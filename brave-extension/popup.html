@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QWEN4 Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>QWEN4 Communication Bridge</h1>
+    <dl>
+      <dt>Server</dt>
+      <dd id="server">…</dd>
+      <dt>Scheda collegata</dt>
+      <dd id="tab">…</dd>
+      <dt>Stato pagina</dt>
+      <dd id="page">…</dd>
+    </dl>
+    <div class="actions">
+      <button type="button" id="attach">Collega questa scheda</button>
+      <button type="button" id="picker">Picker 2-click</button>
+      <button type="button" id="probe">Sonda adattatore</button>
+    </div>
+    <p id="msg" role="status"></p>
+    <pre id="out" hidden></pre>
+  </main>
+  <script src="lib/adapter-core.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

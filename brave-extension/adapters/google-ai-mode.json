@@ -1,0 +1,29 @@
+{
+  "id": "google-ai-mode",
+  "label": "Google AI Mode",
+  "url": "https://www.google.com/search?udm=50",
+  "group": "google",
+  "notes": "Weakest preset (Google search UI is unstable and may show a /sorry/ captcha). Matches every www.google.com page: bind only on an AI Mode tab. Prefer the picker if probe finds nothing.",
+  "matches": ["https://www.google.com/*"],
+  "writer": "react-textarea",
+  "send": { "method": "button", "buttonEnableTimeoutMs": 3000 },
+  "selectors": {
+    "input": ["textarea[aria-label*='Ask' i]", "textarea[placeholder*='Ask' i]", "textarea[name='q']", "textarea"],
+    "sendButton": ["button[aria-label*='Send' i]", "button[aria-label*='Invia' i]", "button[aria-label*='Submit' i]", "@near-input-last-button"],
+    "stopButton": ["button[aria-label*='Stop' i]", "[aria-label*='Interrompi' i]"],
+    "answer": ["[data-subtree='aimc']", "div[data-container-id='main-col'] div[role='heading'] ~ div"],
+    "assistantMessage": ["[data-subtree='aimc']"],
+    "reasoning": [],
+    "actionBar": ["@after-answer-buttons"],
+    "regenerateButton": ["[aria-label*='Regenerate' i]", "[aria-label*='Rigenera' i]"]
+  },
+  "reasoningHeaderPattern": "Thinking|Thought for|Ragionamento",
+  "completion": { "quietMs": 3000, "quietMsDeepThink": 8000, "startTimeoutMs": 45000, "timeoutMs": 240000, "timeoutMsDeepThink": 900000 },
+  "errorPatterns": { "busy": ["Something went wrong", "An AI response is not available", "try again later"] },
+  "humanCheck": {
+    "loginPathPatterns": ["/signin", "/ServiceLogin"],
+    "loginSelectors": [],
+    "challengeTitlePatterns": ["Before you continue", "Prima di continuare", "unusual traffic"],
+    "challengeSelectors": ["iframe[src*='recaptcha']", "form#captcha-form", "#recaptcha"]
+  }
+}

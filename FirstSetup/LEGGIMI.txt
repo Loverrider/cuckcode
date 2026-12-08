@@ -1,0 +1,38 @@
+# FirstSetup-QWEN4 (Setup 1-click da PC vuoto)
+
+## Come usarlo su un PC Windows nuovo
+1. Copia `FirstSetup-QWEN4.bat` sul PC nuovo (se hai gia scaricato `cuckCoDe.exe`, mettilo nella stessa cartella oppure lascialo in `Downloads`).
+2. Fai **doppio click su `FirstSetup-QWEN4.bat`** e premi **INVIO**.
+3. Attendi il download automatico (~24 GB totali, serve almeno ~27 GB liberi su disco).
+   - Se la connessione cade, rilancia `FirstSetup-QWEN4.bat`: **riprende esattamente dal punto in cui si era fermato**.
+4. A fine setup il server AI si avvia da solo e apre **cuckCoDe.exe** pronto all'uso.
+
+## Cosa fa in automatico
+- Controlla/installa **Microsoft Visual C++ Redistributable x64** se manca su Windows.
+- Rileva la scheda video (NVIDIA -> **CUDA 12.4**, AMD/Intel -> **Vulkan**, altrimenti **CPU**) e scarica `llama.cpp b13030`.
+- Scarica e verifica:
+  - `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf` (12,47 GiB)
+  - `Qwen4-35B-A3B-engram-IQ4_NL.gguf` (10,73 GiB, letto via `mmap` + `lazy-mode` da SSD)
+- Genera tutti i file richiesti da `cuckCoDe.exe`:
+  - `start-server.ps1` (ottimizzato automaticamente per la VRAM/CPU del PC)
+  - `start-server.cmd`
+  - `start-cuckCoDe.cmd`
+  - `workspace\` + configurazione iniziale in `%APPDATA%\cuckCoDe\settings.json` (solo se non esiste gia)
+- Se `cuckCoDe.exe` non e' presente in locale, prova a scaricarlo da `https://github.com/Loverrider/cuckcode/releases/latest/download/cuckCoDe.exe`
+  (verificandolo con `SHA256SUMS.txt` se presente). Se la release non esiste ancora (404) il setup continua normalmente.
+- Le impostazioni iniziali usano `settingsVersion: 2`; il contesto-vault e' opzionale (opt-in) e non viene attivato dal setup.
+- Avvia il server AI locale (`http://127.0.0.1:8080`), aspetta che risponda `/health = ok` e apre `cuckCoDe.exe`.
+
+## Scelta del modello e hardware consigliato
+Lo script scarica sempre `IQ2_S` (~12,5 GiB, MoE 35B con ~3B parametri attivi) + Engram `IQ4_NL`, e adatta contesto e offload alla VRAM:
+- 8 GB VRAM: contesto 32768, parte dei layer MoE in RAM/CPU (funziona, piu lento).
+- 12 GB VRAM (NVIDIA/CUDA): contesto 65536, quasi tutti i layer MoE in VRAM.
+- 16+ GB VRAM (NVIDIA/CUDA): contesto 65536, massima velocita.
+- Meno di 8 GB o senza GPU: contesto 16384, inferenza su CPU (lenta); consigliati 32 GB di RAM.
+
+## Opzioni avanzate (da terminale, facoltative)
+- `FirstSetup-QWEN4.bat -Yes` -> nessuna domanda interattiva
+- `FirstSetup-QWEN4.bat -InstallDir "D:\AI\QWEN4"` -> forza la cartella di destinazione
+- `FirstSetup-QWEN4.bat -SkipHash` -> salta la verifica SHA256 del modello (12,47 GiB), che di default e' ATTIVA
+  (hash ufficiale Hugging Face: `e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38`; `-VerifyHash` e' ancora accettato ma non serve piu)
+- `FirstSetup-QWEN4.bat -DryRun -Yes` -> simulazione senza scaricare ne scrivere nulla

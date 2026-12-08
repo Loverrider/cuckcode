@@ -1,0 +1,45 @@
+# ---------------------------------------------------------------
+# Large local runtime data: kept on disk, never committed
+# ---------------------------------------------------------------
+models/
+llama.cpp/
+whisper/
+workspace/
+
+# Binaries, model weights, archives, audio
+*.exe
+*.dll
+*.gguf
+*.bin
+*.zip
+*.7z
+*.tar
+*.tar.*
+*.tgz
+*.wav
+
+# Node / build output
+node_modules/
+cuckCoDe/dist/
+cuckCoDe/release/
+cuckCoDe/artifacts/
+cuckCoDe/.vitest/
+brave-extension/store-package/
+# Former nested repo of cuckCoDe (empty, kept locally as a backup)
+cuckCoDe/.git.nested-backup/
+
+# Runtime state, sessions, tokens
+web-portal/.runtime/
+communication-sessions/
+.qwen4-sessions/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Logs and OS noise
+*.log
+Thumbs.db
+.DS_Store
+Desktop.ini

@@ -1,0 +1,65 @@
+/* ---------- bottom drawer (Terminale / Log) ---------- */
+.stage {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+}
+.stage-top {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 0;
+}
+.drawer {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  height: clamp(140px, var(--drawer-h, 240px), 50%);
+  border-top: 1px solid var(--separator);
+  background: var(--bg-surface);
+}
+.drawer[hidden] {
+  display: none;
+}
+.drawer-resizer {
+  position: absolute;
+  top: -3px;
+  right: 0;
+  left: 0;
+  z-index: 10;
+  height: 6px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.drawer-resizer:hover,
+.drawer-resizer:focus-visible {
+  background: var(--accent-ring);
+  box-shadow: none;
+}
+.drawer-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--separator);
+  background: var(--bg-inset);
+}
+.drawer-body {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.drawer-body[hidden] {
+  display: none;
+}
+.toolbar-fill {
+  flex: 1 1 0;
+  min-width: 0;
+}

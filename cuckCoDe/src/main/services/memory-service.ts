@@ -1,0 +1,924 @@
+// Persistent cross-project & cross-chat memory: structured JSON source of truth (`memory.json`)
+// + automatic human-readable Markdown mirror in `<vault>/_cuckCoDe/Memory.md` when Vault Brain is writable.
+import { randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  AssistantMessage,
+  MemoryCategory,
+  MemoryChatEntry,
+  MemoryFact,
+  MemoryProjectEntry,
+  MemoryScope,
+  MemorySearchHit,
+  MemorySnapshot,
+  ToolMessage,
+  UserMessage,
+} from '../../shared/types';
+import { detectStackTerms } from '../vault/areas';
+import { tokenize } from '../vault/bm25';
+import { errorSignature, jaccard, JACCARD_THRESHOLD } from '../vault/error-memory';
+import { assertVaultWritable, resolveInVault } from '../vault/vault-paths';
+import { isValidChatId, normalizeProjectKey, projectDirName, sameProject, type ChatFile } from './chat-store';
+
+export const MEMORY_CATEGORIES: readonly MemoryCategory[] = ['preference', 'decision', 'architecture', 'convention', 'fact', 'fix'];
+const MAX_FACTS = 600;
+const MAX_CHATS = 600;
+const MAX_PROJECTS = 150;
+const MAX_FACT_CHARS = 600;
+const MAX_SUMMARY_CHARS = 520;
+const MAX_READ_CHAT_CHARS = 8500;
+const DEDUP_JACCARD_THRESHOLD = 0.72;
+const VAULT_MIRROR_REL = '_cuckCoDe/Memory.md';
+
+interface MemoryFile {
+  version: 1;
+  updatedAt: number;
+  facts: MemoryFact[];
+  projects: MemoryProjectEntry[];
+  chats: MemoryChatEntry[];
+}
+
+export interface MemoryServiceOptions {
+  /** Absolute path to `memory.json` (e.g. `<userData>/memory.json`). */
+  filePath: string;
+  /** Optional directory containing `<sha1>/<chatId>.json` files to index automatically. */
+  chatsDir?: string;
+  /** Optional active vault provider for writing the Markdown mirror under `_cuckCoDe/Memory.md`. */
+  getVault?: () => { root: string | null; writable: boolean };
+  /** Known project roots from settings (used during full sync). */
+  getKnownProjects?: () => string[];
+  onChanged?: () => void;
+}
+
+function emptyFile(): MemoryFile {
+  return { version: 1, updatedAt: Date.now(), facts: [], projects: [], chats: [] };
+}
+
+function squash(s: string, max: number): string {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+function isCategory(v: unknown): v is MemoryCategory {
+  return typeof v === 'string' && (MEMORY_CATEGORIES as readonly string[]).includes(v);
+}
+
+function stripAgentBanners(output: string): string {
+  return String(output ?? '')
+    .replace(/\[output del tool[^\]]*\]\s*/gi, '')
+    .replace(/\[(?:NON SEMPLIFICARE|PASSA ALLE MODIFICHE REALI|CAMBIA STRATEGIA|VERIFICA OBBLIGATORIA)[^\]]*\][\s\S]*?(?=\n\n|$)/gi, '')
+    .trim();
+}
+
+function firstUsefulErrorLine(output: string): string {
+  const cleaned = stripAgentBanners(output);
+  const sig = errorSignature(cleaned) ?? errorSignature(output);
+  if (sig?.text) return squash(sig.text, 120);
+  const line = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  return squash(line ?? 'fallito', 120);
+}
+
+/** Deterministic, zero-GPU summary extracted from a saved ChatFile (requests, outcome, edits, failed attempts, verified builds). */
+export function summarizeChatFile(file: ChatFile): MemoryChatEntry {
+  const userMsgs = file.ui.filter((m): m is UserMessage => m.kind === 'user');
+  const asstMsgs = file.ui.filter((m): m is AssistantMessage => m.kind === 'assistant' && m.text.trim() !== '');
+  const toolMsgs = file.ui.filter((m): m is ToolMessage => m.kind === 'tool');
+  const modified = new Set<string>();
+  const readOnly = new Set<string>();
+  const failedMap = new Map<string, string>();
+  const verifiedSet = new Set<string>();
+
+  for (const t of toolMsgs) {
+    if (t.filePath && (t.tool === 'write_file' || t.tool === 'edit_file')) {
+      modified.add(t.filePath.replace(/\\/g, '/'));
+    } else if (t.filePath && t.tool === 'read_file') {
+      readOnly.add(t.filePath.replace(/\\/g, '/'));
+    } else if (t.tool === 'run_command') {
+      const cmdRaw = typeof t.args?.command === 'string' ? t.args.command : t.title.replace(/^run_command\s+/i, '');
+      const cmd = squash(cmdRaw, 90);
+      if (!cmd) continue;
+      if (t.status === 'error') {
+        const err = firstUsefulErrorLine(t.output || '');
+        const key = `${cmd.toLowerCase()}::${err.toLowerCase().slice(0, 40)}`;
+        if (!failedMap.has(key)) failedMap.set(key, `${cmd} → ${err}`);
+      } else if (t.status === 'done') {
+        verifiedSet.add(cmd);
+      }
+    }
+  }
+
+  const filesModified = [...modified].slice(0, 16);
+  const filesTouched = [...modified, ...[...readOnly].filter((f) => !modified.has(f))].slice(0, 16);
+  const failedAttempts = [...failedMap.values()].slice(-6);
+  const verifiedCommands = [...verifiedSet].slice(-4);
+  const completedTodos = (file.todos ?? [])
+    .filter((t) => t.status === 'done')
+    .map((t) => squash(t.title, 80))
+    .slice(0, 6);
+
+  const firstUser = squash(userMsgs[0]?.text ?? file.title ?? '', 160);
+  const lastUser = userMsgs.length > 1 ? squash(userMsgs[userMsgs.length - 1]?.text ?? '', 120) : '';
+  const lastAsst = squash(asstMsgs[asstMsgs.length - 1]?.text ?? '', 210);
+  const summaryParts = [
+    firstUser ? `Richiesta: ${firstUser}` : '',
+    lastUser && lastUser.toLowerCase() !== firstUser.toLowerCase() ? `Ultimo focus: ${lastUser}` : '',
+    lastAsst ? `Esito: ${lastAsst}` : '',
+    file.goal?.text ? `Goal (${file.goal.phase}): ${squash(file.goal.text, 100)}` : '',
+    failedAttempts.length ? `Errori visti: ${squash(failedAttempts[failedAttempts.length - 1], 110)}` : '',
+  ].filter(Boolean);
+
+  return {
+    chatId: file.id,
+    projectRoot: file.projectRoot,
+    projectName: path.basename(file.projectRoot) || file.projectRoot,
+    title: file.title || 'Nuova chat',
+    summary: squash(summaryParts.join(' · '), MAX_SUMMARY_CHARS),
+    filesTouched,
+    ...(filesModified.length ? { filesModified } : {}),
+    ...(failedAttempts.length ? { failedAttempts } : {}),
+    ...(verifiedCommands.length ? { verifiedCommands } : {}),
+    ...(completedTodos.length ? { completedTodos } : {}),
+    messageCount: userMsgs.length + asstMsgs.length,
+    createdAt: file.createdAt,
+    updatedAt: file.updatedAt,
+  };
+}
+
+function scoreText(queryTerms: string[], haystack: string, boost = 1): number {
+  if (queryTerms.length === 0) return boost;
+  const hayTokens = new Set(tokenize(haystack));
+  const low = haystack.toLowerCase();
+  let matched = 0;
+  for (const q of queryTerms) {
+    if (hayTokens.has(q)) matched += 1.2;
+    else if (low.includes(q)) matched += 0.7;
+  }
+  if (matched === 0) return 0;
+  return (matched / queryTerms.length) * boost;
+}
+
+/** Recall scorer for natural-language prompts: normalizes by at most 4 terms so long prompts still surface exact technical/file matches. */
+function scoreRecall(queryTerms: string[], haystack: string, boost = 1): number {
+  if (queryTerms.length === 0) return 0;
+  const hayTokens = new Set(tokenize(haystack));
+  const low = haystack.toLowerCase();
+  let matched = 0;
+  let hits = 0;
+  for (const q of queryTerms) {
+    if (q.length < 2) continue;
+    if (hayTokens.has(q)) {
+      matched += q.length >= 5 ? 1.4 : 1.0;
+      hits++;
+    } else if (q.length >= 4 && low.includes(q)) {
+      matched += 0.8;
+      hits++;
+    }
+  }
+  if (hits === 0) return 0;
+  const denom = Math.max(1, Math.min(queryTerms.length, 4));
+  return (matched / denom) * boost;
+}
+
+export class MemoryService {
+  private data: MemoryFile;
+  private writeQueue: Promise<unknown> = Promise.resolve();
+  private lastMirrorPath: string | null = null;
+
+  constructor(private readonly opts: MemoryServiceOptions) {
+    this.data = this.loadSync();
+  }
+
+  private loadSync(): MemoryFile {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.opts.filePath, 'utf8')) as Partial<MemoryFile>;
+      if (!raw || typeof raw !== 'object' || raw.version !== 1) return emptyFile();
+      return {
+        version: 1,
+        updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+        facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => f && typeof f.id === 'string' && typeof f.text === 'string').slice(0, MAX_FACTS) : [],
+        projects: Array.isArray(raw.projects) ? raw.projects.filter((p) => p && typeof p.root === 'string').slice(0, MAX_PROJECTS) : [],
+        chats: Array.isArray(raw.chats) ? raw.chats.filter((c) => c && typeof c.chatId === 'string').slice(0, MAX_CHATS) : [],
+      };
+    } catch {
+      return emptyFile();
+    }
+  }
+
+  getSnapshot(): MemorySnapshot {
+    return {
+      filePath: this.opts.filePath,
+      vaultMirrorPath: this.lastMirrorPath,
+      updatedAt: this.data.updatedAt,
+      facts: this.data.facts.map((f) => ({ ...f })),
+      projects: this.data.projects.map((p) => ({ ...p, stack: [...p.stack], keyFiles: [...p.keyFiles] })),
+      chats: this.data.chats.map((c) => ({ ...c, filesTouched: [...c.filesTouched] })),
+    };
+  }
+
+  /** Adds (or semantically deduplicates/updates) a persistent memory fact. */
+  async addFact(input: {
+    category?: unknown;
+    text: string;
+    scope?: MemoryScope;
+    projectRoot?: string | null;
+    sourceChatId?: string | null;
+    errorKey?: string;
+    errorSignature?: string;
+    files?: readonly string[];
+    pinned?: boolean;
+  }): Promise<MemoryFact> {
+    const clean = squash(String(input.text ?? ''), MAX_FACT_CHARS);
+    if (!clean) throw new Error('Testo della memoria vuoto.');
+    const category: MemoryCategory = isCategory(input.category) ? input.category : 'fact';
+    const scope: MemoryScope = input.scope === 'project' && input.projectRoot ? 'project' : input.scope === 'global' ? 'global' : input.projectRoot ? 'project' : 'global';
+    const projectRoot = scope === 'project' ? (input.projectRoot ?? null) : null;
+    const files = input.files?.length
+      ? [...new Set(input.files.map((f) => f.replace(/\\/g, '/').trim()).filter(Boolean))].slice(0, 10)
+      : undefined;
+    const now = Date.now();
+    const norm = clean.toLowerCase();
+    const newTokens = [...new Set(tokenize(clean))];
+
+    const sameScope = (f: MemoryFact): boolean =>
+      f.scope === scope && (scope === 'global' || (Boolean(f.projectRoot && projectRoot) && sameProject(f.projectRoot!, projectRoot!)));
+
+    let existing = this.data.facts.find((f) => sameScope(f) && f.text.toLowerCase() === norm);
+    const exactMatch = Boolean(existing);
+    if (!existing && input.errorKey) {
+      existing = this.data.facts.find((f) => sameScope(f) && f.category === 'fix' && f.errorKey === input.errorKey);
+    }
+    if (!existing && newTokens.length >= 4) {
+      let bestSim = 0;
+      for (const f of this.data.facts) {
+        if (!sameScope(f) || f.category !== category) continue;
+        const sim = jaccard(newTokens, [...new Set(tokenize(f.text))]);
+        if (sim >= DEDUP_JACCARD_THRESHOLD && sim > bestSim) {
+          bestSim = sim;
+          existing = f;
+        }
+      }
+    }
+
+    if (existing) {
+      existing.category = category;
+      if (!exactMatch) existing.text = clean;
+      existing.updatedAt = now;
+      existing.hitCount = (existing.hitCount ?? 1) + 1;
+      existing.lastUsedAt = now;
+      if (input.sourceChatId) existing.sourceChatId = input.sourceChatId;
+      if (input.errorKey) existing.errorKey = input.errorKey;
+      if (input.errorSignature) existing.errorSignature = input.errorSignature;
+      if (files?.length) existing.files = [...new Set([...files, ...(existing.files ?? [])])].slice(0, 12);
+      if (input.pinned !== undefined) existing.pinned = input.pinned;
+      await this.persist();
+      return { ...existing };
+    }
+
+    const fact: MemoryFact = {
+      id: randomUUID(),
+      scope,
+      projectRoot,
+      category,
+      text: clean,
+      sourceChatId: input.sourceChatId ?? null,
+      createdAt: now,
+      updatedAt: now,
+      hitCount: 1,
+      lastUsedAt: now,
+      ...(input.errorKey ? { errorKey: input.errorKey } : {}),
+      ...(input.errorSignature ? { errorSignature: input.errorSignature } : {}),
+      ...(files?.length ? { files } : {}),
+      ...(input.pinned ? { pinned: true } : {}),
+    };
+    this.data.facts.unshift(fact);
+    if (this.data.facts.length > MAX_FACTS) {
+      // Keep pinned facts and highest-utility recent facts when trimming at capacity
+      this.data.facts.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt));
+      this.data.facts.length = MAX_FACTS;
+    }
+    await this.persist();
+    return { ...fact };
+  }
+
+  /** Stores a verified error -> fix lesson directly in persistent memory (works even without an Obsidian Vault). */
+  async recordVerifiedFix(input: {
+    errorKey: string;
+    errorSignature: string;
+    rootCause: string;
+    verifiedFix: string;
+    command: string;
+    files: readonly string[];
+    projectRoot: string | null;
+    sourceChatId?: string | null;
+  }): Promise<MemoryFact> {
+    const filePart = input.files.length ? ` [file: ${input.files.slice(0, 4).join(', ')}]` : '';
+    const cmdPart = input.command ? ` [cmd: ${squash(input.command, 60)}]` : '';
+    const text = `Errore (${squash(input.errorSignature, 120)}): ${squash(input.rootCause, 160)} → Fix verificato: ${squash(input.verifiedFix, 180)}${filePart}${cmdPart}`;
+    return this.addFact({
+      category: 'fix',
+      text,
+      scope: input.projectRoot ? 'project' : 'global',
+      projectRoot: input.projectRoot,
+      sourceChatId: input.sourceChatId ?? null,
+      errorKey: input.errorKey,
+      errorSignature: input.errorSignature,
+      files: input.files,
+    });
+  }
+
+  /** Looks up a failing command output against persisted `fix` facts (O(1) key match or Jaccard similarity). */
+  lookupErrorOutput(output: string, activeProjectRoot: string | null): { fact: MemoryFact; text: string } | null {
+    const sig = errorSignature(output);
+    if (!sig) return null;
+    let best: { fact: MemoryFact; score: number } | null = null;
+    for (const f of this.data.facts) {
+      if (f.category !== 'fix') continue;
+      const projBonus =
+        activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 0.15 : f.scope === 'global' ? 0.05 : 0;
+      if (f.errorKey && f.errorKey === sig.key) {
+        const s = 1 + projBonus;
+        if (!best || s > best.score) best = { fact: f, score: s };
+        continue;
+      }
+      const refText = f.errorSignature || f.text;
+      const refTokens = [...new Set(tokenize(refText.toLowerCase()).filter((t) => t !== 'path' && t !== 'hex'))];
+      const j = jaccard(sig.tokens, refTokens);
+      if (j >= JACCARD_THRESHOLD) {
+        const s = j + projBonus;
+        if (!best || s > best.score) best = { fact: f, score: s };
+      }
+    }
+    if (!best) return null;
+    best.fact.hitCount = (best.fact.hitCount ?? 1) + 1;
+    best.fact.lastUsedAt = Date.now();
+    const where = best.fact.projectRoot ? path.basename(best.fact.projectRoot) : 'globale';
+    const text = squash(`[Memoria errori persistente · ${where}] ${best.fact.text}`, 1000);
+    return { fact: { ...best.fact }, text };
+  }
+
+  async deleteFact(id: string): Promise<void> {
+    const before = this.data.facts.length;
+    this.data.facts = this.data.facts.filter((f) => f.id !== id);
+    if (this.data.facts.length !== before) await this.persist();
+  }
+
+  /** Indexes or updates one saved ChatFile and its project entry. */
+  async recordChat(file: ChatFile): Promise<void> {
+    if (!file.projectRoot || !file.id) return;
+    const entry = summarizeChatFile(file);
+    this.upsertChat(entry);
+    await this.upsertProject(file.projectRoot, entry.filesTouched, entry.updatedAt);
+    await this.persist();
+  }
+
+  /** Removes a deleted chat from the memory catalog. */
+  async removeChat(projectRoot: string, chatId: string): Promise<void> {
+    const before = this.data.chats.length;
+    this.data.chats = this.data.chats.filter((c) => !(c.chatId === chatId && sameProject(c.projectRoot, projectRoot)));
+    if (this.data.chats.length !== before) {
+      this.recountProjectChats(projectRoot);
+      await this.persist();
+    }
+  }
+
+  /** Full sync from disk: scans all existing ChatStore files + known projects and refreshes memory.json + Vault mirror. */
+  async syncFromDisk(): Promise<MemorySnapshot> {
+    const dir = this.opts.chatsDir;
+    const seenKeys = new Set<string>();
+    const projectSet = new Map<string, string>();
+    for (const p of this.opts.getKnownProjects?.() ?? []) {
+      if (p) projectSet.set(normalizeProjectKey(p), p);
+    }
+
+    if (dir) {
+      const subdirs = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const sd of subdirs) {
+        if (!sd.isDirectory()) continue;
+        const fullSub = path.join(dir, sd.name);
+        const files = await fsp.readdir(fullSub).catch(() => []);
+        for (const name of files) {
+          if (!name.endsWith('.json')) continue;
+          try {
+            const parsed = JSON.parse(await fsp.readFile(path.join(fullSub, name), 'utf8')) as Partial<ChatFile>;
+            if (!parsed || parsed.version !== 1 || !parsed.id || !parsed.projectRoot || !Array.isArray(parsed.ui)) continue;
+            const entry = summarizeChatFile(parsed as ChatFile);
+            this.upsertChat(entry);
+            seenKeys.add(`${normalizeProjectKey(entry.projectRoot)}::${entry.chatId}`);
+            projectSet.set(normalizeProjectKey(entry.projectRoot), entry.projectRoot);
+          } catch {
+            /* skip malformed chat file */
+          }
+        }
+      }
+      // Remove stale entries whose chat file was deleted from disk
+      this.data.chats = this.data.chats.filter((c) => seenKeys.has(`${normalizeProjectKey(c.projectRoot)}::${c.chatId}`));
+    }
+
+    for (const root of projectSet.values()) {
+      const projectChats = this.data.chats.filter((c) => sameProject(c.projectRoot, root));
+      const keyFiles = [...new Set(projectChats.flatMap((c) => c.filesTouched))].slice(0, 16);
+      const lastActiveAt = projectChats.reduce((m, c) => Math.max(m, c.updatedAt), 0) || Date.now();
+      await this.upsertProject(root, keyFiles, lastActiveAt);
+    }
+    this.data.projects.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    this.data.chats.sort((a, b) => b.updatedAt - a.updatedAt);
+    await this.persist();
+    return this.getSnapshot();
+  }
+
+  /** Searches facts, projects and past chats (ranked by relevance + active project boost). */
+  search(query: string, activeProjectRoot?: string | null, limit = 12): MemorySearchHit[] {
+    const q = (query ?? '').trim();
+    const terms = q ? tokenize(q) : [];
+    const hits: MemorySearchHit[] = [];
+
+    for (const f of this.data.facts) {
+      const projBoost = f.scope === 'global' ? 1.15 : activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 1.35 : 0.9;
+      const s = scoreText(terms, `${f.category} ${f.text} ${f.projectRoot ?? ''}`, projBoost);
+      if (s > 0) {
+        hits.push({
+          kind: 'fact',
+          id: f.id,
+          title: `${f.category} (${f.scope === 'global' ? 'globale' : path.basename(f.projectRoot ?? '')})`,
+          text: f.text,
+          projectRoot: f.projectRoot,
+          category: f.category,
+          updatedAt: f.updatedAt,
+          score: Math.round(s * 100) / 100,
+        });
+      }
+    }
+    for (const p of this.data.projects) {
+      const boost = activeProjectRoot && sameProject(p.root, activeProjectRoot) ? 1.25 : 0.95;
+      const hay = `${p.name} ${p.root} ${p.stack.join(' ')} ${p.summary} ${p.keyFiles.join(' ')}`;
+      const s = scoreText(terms, hay, boost);
+      if (s > 0) {
+        hits.push({
+          kind: 'project',
+          id: p.root,
+          title: `Progetto: ${p.name}`,
+          text: [p.stack.length ? `Stack: ${p.stack.join(', ')}` : '', p.summary, `${p.chatCount} chat`].filter(Boolean).join(' · '),
+          projectRoot: p.root,
+          updatedAt: p.lastActiveAt,
+          score: Math.round(s * 100) / 100,
+        });
+      }
+    }
+    for (const c of this.data.chats) {
+      const boost = activeProjectRoot && sameProject(c.projectRoot, activeProjectRoot) ? 1.2 : 0.9;
+      const hay = `${c.title} ${c.projectName} ${c.summary} ${c.filesTouched.join(' ')} ${(c.failedAttempts ?? []).join(' ')} ${(c.completedTodos ?? []).join(' ')}`;
+      const s = scoreText(terms, hay, boost);
+      if (s > 0) {
+        hits.push({
+          kind: 'chat',
+          id: c.chatId,
+          title: `${c.title} (${c.projectName})`,
+          text: c.summary || `${c.messageCount} messaggi`,
+          projectRoot: c.projectRoot,
+          chatId: c.chatId,
+          updatedAt: c.updatedAt,
+          score: Math.round(s * 100) / 100,
+        });
+      }
+    }
+
+    return hits.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt).slice(0, limit);
+  }
+
+  private sortFactsForPrompt(facts: MemoryFact[]): MemoryFact[] {
+    const catWeight: Record<MemoryCategory, number> = {
+      preference: 5,
+      convention: 4,
+      architecture: 4,
+      decision: 3,
+      fix: 3,
+      fact: 2,
+    };
+    return [...facts].sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff) return pinDiff;
+      const scoreA = (catWeight[a.category] ?? 1) + Math.min(4, (a.hitCount ?? 1) * 0.5);
+      const scoreB = (catWeight[b.category] ?? 1) + Math.min(4, (b.hitCount ?? 1) * 0.5);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt);
+    });
+  }
+
+  private basePromptSelection(activeProjectRoot: string | null, currentChatId?: string | null) {
+    const globalFacts = this.sortFactsForPrompt(this.data.facts.filter((f) => f.scope === 'global')).slice(0, 10);
+    const projectFacts = activeProjectRoot
+      ? this.sortFactsForPrompt(
+          this.data.facts.filter((f) => f.scope === 'project' && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot)),
+        ).slice(0, 12)
+      : [];
+    const recentProjectChats = activeProjectRoot
+      ? this.data.chats
+          .filter((c) => sameProject(c.projectRoot, activeProjectRoot) && c.chatId !== currentChatId)
+          .slice(0, 5)
+      : this.data.chats.filter((c) => c.chatId !== currentChatId).slice(0, 5);
+    const otherProjects = this.data.projects
+      .filter((p) => !activeProjectRoot || !sameProject(p.root, activeProjectRoot))
+      .slice(0, 6);
+    return { globalFacts, projectFacts, recentProjectChats, otherProjects };
+  }
+
+  /** Compact `<agent_memory>` context block injected once into the stable system prompt (~400-750 tokens max). */
+  buildPromptBlock(activeProjectRoot: string | null, currentChatId?: string | null): string {
+    const { globalFacts, projectFacts, recentProjectChats, otherProjects } = this.basePromptSelection(activeProjectRoot, currentChatId);
+    if (!globalFacts.length && !projectFacts.length && !recentProjectChats.length && !otherProjects.length) return '';
+
+    const lines: string[] = [
+      '<agent_memory>',
+      'Memoria persistente locale dell’utente (progetti, chat passate, errori già visti, preferenze e decisioni). Usa `memory_search` / `memory_list_chats` / `memory_read_chat(chat_id)` per ispezionare dettagli precisi di chat passate senza rifare indagini lunghe, e `memory_save` per fissare nuove decisioni, vincoli, toolchain o cause radice.',
+    ];
+    if (globalFacts.length) {
+      lines.push('Preferenze e fatti globali:');
+      for (const f of globalFacts) lines.push(`- [${f.category}] ${f.text}`);
+    }
+    if (projectFacts.length) {
+      lines.push('Memoria del progetto attivo:');
+      for (const f of projectFacts) {
+        const files = f.files?.length ? ` (file: ${f.files.slice(0, 3).join(', ')})` : '';
+        lines.push(`- [${f.category}] ${f.text}${files}`);
+      }
+    }
+    if (recentProjectChats.length) {
+      lines.push('Chat recenti in questo progetto (puoi aprire i dettagli con `memory_read_chat`):');
+      for (const c of recentProjectChats) {
+        const day = new Date(c.updatedAt).toISOString().slice(0, 10);
+        const mod = c.filesModified?.length ? c.filesModified : c.filesTouched;
+        const files = mod.length ? ` | file: ${mod.slice(0, 4).join(', ')}` : '';
+        const fails = c.failedAttempts?.length ? ` | falliti: ${squash(c.failedAttempts[0], 90)}` : '';
+        lines.push(`- ${day} [chat_id=${c.chatId}] «${c.title}»: ${squash(c.summary, 170)}${files}${fails}`);
+      }
+    }
+    if (otherProjects.length) {
+      lines.push(
+        `Altri progetti noti: ${otherProjects.map((p) => `${p.name}${p.stack.length ? ` [${p.stack.slice(0, 3).join('/')}]` : ''} (${p.chatCount} chat)`).join(', ')}`,
+      );
+    }
+    lines.push('</agent_memory>');
+    return lines.join('\n');
+  }
+
+  /**
+   * Per-turn contextual recall injected transiently on the latest user message (0 GPU, KV-cache friendly).
+   * Pulls relevant older facts (beyond the top 10/12 in the base prompt) and past chats matching the prompt or active files.
+   */
+  buildTurnRecall(
+    query: string,
+    activeProjectRoot: string | null,
+    currentChatId?: string | null,
+    activeFiles: readonly string[] = [],
+  ): string {
+    const q = [query, ...activeFiles].join(' ').trim();
+    const terms = tokenize(q);
+    if (terms.length === 0) return '';
+
+    const base = this.basePromptSelection(activeProjectRoot, currentChatId);
+    const baseFactIds = new Set([...base.globalFacts, ...base.projectFacts].map((f) => f.id));
+    const baseChatIds = new Set(base.recentProjectChats.map((c) => c.chatId));
+    const activeFileSet = new Set(activeFiles.map((f) => path.basename(f).toLowerCase()));
+
+    const extraFacts: Array<{ fact: MemoryFact; score: number }> = [];
+    for (const f of this.data.facts) {
+      if (baseFactIds.has(f.id)) continue;
+      let boost = f.scope === 'global' ? 1.1 : activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 1.45 : 0.85;
+      if (f.category === 'fix' || f.category === 'architecture' || f.category === 'decision') boost += 0.2;
+      const fileHit = Boolean(f.files?.some((ff) => activeFileSet.has(path.basename(ff).toLowerCase())));
+      if (fileHit) boost += 0.6;
+      const hay = `${f.category} ${f.text} ${(f.files ?? []).join(' ')} ${f.errorSignature ?? ''}`;
+      const s = scoreRecall(terms, hay, boost) + (fileHit ? 0.5 : 0);
+      if (s >= 0.45) extraFacts.push({ fact: f, score: s });
+    }
+    extraFacts.sort((a, b) => b.score - a.score || b.fact.updatedAt - a.fact.updatedAt);
+
+    const extraChats: Array<{ chat: MemoryChatEntry; score: number }> = [];
+    for (const c of this.data.chats) {
+      if (c.chatId === currentChatId || baseChatIds.has(c.chatId)) continue;
+      let boost = activeProjectRoot && sameProject(c.projectRoot, activeProjectRoot) ? 1.35 : 0.85;
+      const allFiles = [...(c.filesModified ?? []), ...c.filesTouched];
+      const fileHit = allFiles.some((ff) => activeFileSet.has(path.basename(ff).toLowerCase()));
+      if (fileHit) boost += 0.5;
+      const hay = `${c.title} ${c.summary} ${allFiles.join(' ')} ${(c.failedAttempts ?? []).join(' ')} ${(c.verifiedCommands ?? []).join(' ')}`;
+      const s = scoreRecall(terms, hay, boost) + (fileHit ? 0.4 : 0);
+      if (s >= 0.45) extraChats.push({ chat: c, score: s });
+    }
+    extraChats.sort((a, b) => b.score - a.score || b.chat.updatedAt - a.chat.updatedAt);
+
+    const topFacts = extraFacts.slice(0, 5);
+    const topChats = extraChats.slice(0, 3);
+    if (topFacts.length === 0 && topChats.length === 0) return '';
+
+    const now = Date.now();
+    const lines: string[] = ['<memory_recall>', 'Ricordi pertinenti a questo messaggio recuperati da sessioni precedenti:'];
+    for (const { fact } of topFacts) {
+      fact.hitCount = (fact.hitCount ?? 1) + 1;
+      fact.lastUsedAt = now;
+      const files = fact.files?.length ? ` (file: ${fact.files.slice(0, 3).join(', ')})` : '';
+      lines.push(`- [${fact.category}] ${fact.text}${files}`);
+    }
+    for (const { chat } of topChats) {
+      const day = new Date(chat.updatedAt).toISOString().slice(0, 10);
+      const fails = chat.failedAttempts?.length ? ` | errori già visti: ${chat.failedAttempts.slice(0, 2).join('; ')}` : '';
+      lines.push(`- Chat passata ${day} [chat_id=${chat.chatId}] «${chat.title}»: ${squash(chat.summary, 180)}${fails}`);
+    }
+    if (topChats.length > 0) {
+      lines.push('Usa `memory_read_chat({ chat_id })` per leggere i dettagli esatti di una chat passata.');
+    }
+    lines.push('</memory_recall>');
+    return lines.join('\n');
+  }
+
+  /** Reads a persisted past chat from `chatsDir` (read-only, bounded, optional keyword filter) so Qwen4 can inspect exact past debug turns. */
+  async readChatTranscript(chatId: string, opts: { query?: string; maxMessages?: number } = {}): Promise<string> {
+    if (!isValidChatId(chatId)) throw new Error(`chat_id non valido: ${chatId}`);
+    const dir = this.opts.chatsDir;
+    if (!dir) return 'Archivio chat non disponibile in questo contesto.';
+
+    const entry = this.data.chats.find((c) => c.chatId === chatId) ?? null;
+    const candidates: string[] = [];
+    if (entry) {
+      candidates.push(path.join(dir, projectDirName(entry.projectRoot), `${chatId}.json`));
+    }
+    if (candidates.length === 0 || !fs.existsSync(candidates[0])) {
+      const subdirs = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const sd of subdirs) {
+        if (!sd.isDirectory()) continue;
+        const p = path.join(dir, sd.name, `${chatId}.json`);
+        if (fs.existsSync(p)) {
+          candidates.unshift(p);
+          break;
+        }
+      }
+    }
+
+    let chat: ChatFile | null = null;
+    for (const file of candidates) {
+      try {
+        const parsed = JSON.parse(await fsp.readFile(file, 'utf8')) as Partial<ChatFile>;
+        if (parsed && parsed.version === 1 && parsed.id === chatId && Array.isArray(parsed.ui)) {
+          chat = parsed as ChatFile;
+          break;
+        }
+      } catch {
+        /* try next candidate */
+      }
+    }
+    if (!chat) return `Chat "${chatId}" non trovata su disco.`;
+
+    const maxMsgs = Math.min(30, Math.max(4, Math.trunc(Number(opts.maxMessages) || 14)));
+    const qTerms = opts.query?.trim() ? tokenize(opts.query.trim()) : [];
+
+    type RenderedTurn = { idx: number; kind: 'user' | 'assistant' | 'tool'; text: string; important: boolean };
+    const rendered: RenderedTurn[] = [];
+    for (let i = 0; i < chat.ui.length; i++) {
+      const m = chat.ui[i];
+      if (m.kind === 'user') {
+        rendered.push({ idx: i, kind: 'user', text: `[UTENTE] ${squash(m.text, 500)}`, important: true });
+      } else if (m.kind === 'assistant' && m.text.trim()) {
+        rendered.push({ idx: i, kind: 'assistant', text: `[ASSISTENTE] ${squash(m.text, 700)}`, important: true });
+      } else if (m.kind === 'tool') {
+        if (m.tool === 'run_command' || m.tool === 'edit_file' || m.tool === 'write_file' || m.tool === 'memory_save' || m.status === 'error') {
+          const cleanOut = stripAgentBanners(m.output || '');
+          const outPreview = m.status === 'error' ? squash(cleanOut, 380) : squash(cleanOut, 180);
+          const tag = m.status === 'error' ? 'ERRORE' : m.status.toUpperCase();
+          rendered.push({
+            idx: i,
+            kind: 'tool',
+            text: `[TOOL ${tag}] ${m.title}${outPreview ? ` -> ${outPreview}` : ''}`,
+            important: m.status === 'error' || m.tool === 'edit_file' || m.tool === 'write_file',
+          });
+        }
+      }
+    }
+
+    let picked: RenderedTurn[];
+    if (qTerms.length > 0) {
+      const matchIndices = new Set<number>();
+      for (let i = 0; i < rendered.length; i++) {
+        if (scoreText(qTerms, rendered[i].text) > 0) {
+          for (let d = -1; d <= 1; d++) {
+            const j = i + d;
+            if (j >= 0 && j < rendered.length) matchIndices.add(j);
+          }
+          // Also include the concluding assistant reply of that turn so the resolution is never missed
+          for (let j = i + 1; j < rendered.length; j++) {
+            if (rendered[j].kind === 'user') break;
+            if (rendered[j].kind === 'assistant') {
+              matchIndices.add(j);
+              break;
+            }
+          }
+        }
+      }
+      picked = [...matchIndices]
+        .sort((a, b) => a - b)
+        .map((i) => rendered[i])
+        .slice(-maxMsgs);
+      if (picked.length === 0) {
+        return `Nessuna corrispondenza per "${opts.query}" nella chat ${chat.id} («${chat.title}»).`;
+      }
+    } else if (rendered.length <= maxMsgs) {
+      picked = rendered;
+    } else {
+      // Keep the opening user request + most recent turns + any earlier error/edit highlights
+      const first = rendered.slice(0, 2);
+      const tail = rendered.slice(-(maxMsgs - 2));
+      picked = [...first, { idx: -1, kind: 'tool', text: `... (${rendered.length - maxMsgs} eventi intermedi omessi; passa \`query\` per filtrare) ...`, important: false }, ...tail];
+    }
+
+    const summary = summarizeChatFile(chat);
+    const header: string[] = [
+      `Chat: «${chat.title}» [chat_id=${chat.id}]`,
+      `Progetto: ${path.basename(chat.projectRoot)} (${chat.projectRoot}) · Aggiornata: ${new Date(chat.updatedAt).toISOString().slice(0, 10)}`,
+    ];
+    if (summary.filesModified?.length) header.push(`File modificati: ${summary.filesModified.join(', ')}`);
+    if (summary.failedAttempts?.length) header.push(`Errori/tentativi falliti: ${summary.failedAttempts.join(' | ')}`);
+    if (summary.verifiedCommands?.length) header.push(`Comandi riusciti: ${summary.verifiedCommands.join(' | ')}`);
+    if (summary.completedTodos?.length) header.push(`Checklist completata: ${summary.completedTodos.join('; ')}`);
+
+    let body = [...header, '', ...picked.map((r) => r.text)].join('\n');
+    if (body.length > MAX_READ_CHAT_CHARS) {
+      body = `${body.slice(0, MAX_READ_CHAT_CHARS - 20)}\n…[troncato]`;
+    }
+    return body;
+  }
+
+  /** Tool output for `memory_search`. */
+  toolSearch(query: string, activeProjectRoot: string | null): string {
+    const hits = this.search(query, activeProjectRoot, 12);
+    if (hits.length === 0) return 'Nessun risultato trovato nella memoria persistente.';
+    return hits
+      .map((h, i) => {
+        const day = new Date(h.updatedAt).toISOString().slice(0, 10);
+        const chatTag = h.kind === 'chat' && h.chatId ? ` [chat_id=${h.chatId}]` : '';
+        return `${i + 1}. [${h.kind}] ${h.title}${chatTag} (${day})\n   ${h.text}`;
+      })
+      .join('\n');
+  }
+
+  /** Tool output for `memory_list_chats`. */
+  toolListChats(projectFilter?: string, query?: string): string {
+    let list = [...this.data.chats];
+    if (projectFilter?.trim()) {
+      const f = projectFilter.trim().toLowerCase();
+      list = list.filter((c) => c.projectName.toLowerCase().includes(f) || c.projectRoot.toLowerCase().includes(f));
+    }
+    if (query?.trim()) {
+      const terms = tokenize(query);
+      list = list.filter(
+        (c) => scoreText(terms, `${c.title} ${c.summary} ${c.filesTouched.join(' ')} ${(c.failedAttempts ?? []).join(' ')}`) > 0,
+      );
+    }
+    if (list.length === 0) return 'Nessuna chat trovata in memoria.';
+    return list
+      .slice(0, 15)
+      .map((c, i) => {
+        const day = new Date(c.updatedAt).toISOString().slice(0, 10);
+        const mod = c.filesModified?.length ? c.filesModified : c.filesTouched;
+        const files = mod.length ? ` | file: ${mod.slice(0, 5).join(', ')}` : '';
+        const fails = c.failedAttempts?.length ? `\n   Falliti: ${c.failedAttempts.slice(0, 2).join(' ; ')}` : '';
+        return `${i + 1}. [${c.projectName}] ${day} [chat_id=${c.chatId}] — ${c.title} (${c.messageCount} msg)${files}\n   ${c.summary}${fails}`;
+      })
+      .join('\n');
+  }
+
+  // ------------------------------------------------------------ internals
+  private upsertChat(entry: MemoryChatEntry): void {
+    const idx = this.data.chats.findIndex((c) => c.chatId === entry.chatId && sameProject(c.projectRoot, entry.projectRoot));
+    if (idx >= 0) this.data.chats[idx] = entry;
+    else this.data.chats.unshift(entry);
+    this.data.chats.sort((a, b) => b.updatedAt - a.updatedAt);
+    if (this.data.chats.length > MAX_CHATS) this.data.chats.length = MAX_CHATS;
+  }
+
+  private recountProjectChats(projectRoot: string): void {
+    const p = this.data.projects.find((x) => sameProject(x.root, projectRoot));
+    if (p) p.chatCount = this.data.chats.filter((c) => sameProject(c.projectRoot, projectRoot)).length;
+  }
+
+  private async upsertProject(root: string, touchedFiles: readonly string[], activeAt: number): Promise<void> {
+    const stack = await detectStackTerms(root).catch(() => []);
+    const chatCount = this.data.chats.filter((c) => sameProject(c.projectRoot, root)).length;
+    const latestTitles = this.data.chats
+      .filter((c) => sameProject(c.projectRoot, root))
+      .slice(0, 3)
+      .map((c) => c.title);
+    const existing = this.data.projects.find((p) => sameProject(p.root, root));
+    if (existing) {
+      existing.stack = [...new Set([...existing.stack, ...stack])].slice(0, 12);
+      existing.keyFiles = [...new Set([...touchedFiles, ...existing.keyFiles])].slice(0, 16);
+      existing.chatCount = chatCount;
+      existing.lastActiveAt = Math.max(existing.lastActiveAt, activeAt);
+      if (latestTitles.length) existing.summary = squash(`Attività recenti: ${latestTitles.join('; ')}`, 240);
+    } else {
+      this.data.projects.unshift({
+        root,
+        name: path.basename(root) || root,
+        stack: stack.slice(0, 12),
+        summary: latestTitles.length ? squash(`Attività recenti: ${latestTitles.join('; ')}`, 240) : '',
+        keyFiles: [...new Set(touchedFiles)].slice(0, 16),
+        chatCount,
+        lastActiveAt: activeAt,
+      });
+      if (this.data.projects.length > MAX_PROJECTS) this.data.projects.length = MAX_PROJECTS;
+    }
+  }
+
+  private persist(): Promise<void> {
+    this.data.updatedAt = Date.now();
+    const snapshot = JSON.stringify(this.data, null, 2);
+    const md = this.renderVaultMarkdown();
+    const run = this.writeQueue.then(async () => {
+      await this.writeAtomic(this.opts.filePath, snapshot);
+      await this.writeVaultMirror(md);
+      this.opts.onChanged?.();
+    });
+    this.writeQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async writeAtomic(target: string, content: string): Promise<void> {
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      await fsp.writeFile(tmp, content, 'utf8');
+      await fsp.rename(tmp, target);
+    } catch (err) {
+      await fsp.rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async writeVaultMirror(markdown: string): Promise<void> {
+    const vault = this.opts.getVault?.();
+    if (!vault?.root || !vault.writable) {
+      this.lastMirrorPath = null;
+      return;
+    }
+    try {
+      const abs = resolveInVault(vault.root, VAULT_MIRROR_REL);
+      assertVaultWritable(vault.root, abs);
+      await this.writeAtomic(abs, markdown);
+      this.lastMirrorPath = VAULT_MIRROR_REL;
+    } catch {
+      this.lastMirrorPath = null;
+    }
+  }
+
+  private renderVaultMarkdown(): string {
+    const iso = new Date(this.data.updatedAt).toISOString();
+    const lines: string[] = [
+      '---',
+      'type: memory',
+      'title: "Memoria Persistente cuckCoDe"',
+      `updated_at: ${iso}`,
+      `projects: ${this.data.projects.length}`,
+      `chats: ${this.data.chats.length}`,
+      `facts: ${this.data.facts.length}`,
+      '---',
+      '',
+      '# Memoria Persistente cuckCoDe',
+      '',
+      `> Mirror automatico generato da \`memory.json\` (${iso}). Contiene progetti, indice chat, preferenze e decisioni memorizzate.`,
+      '',
+      '## Preferenze e Decisioni Globali',
+      '',
+    ];
+    const globals = this.data.facts.filter((f) => f.scope === 'global');
+    if (globals.length === 0) lines.push('- *(nessuna voce globale salvata)*');
+    for (const f of globals) {
+      lines.push(`- **[${f.category}]** ${f.text} _(${new Date(f.updatedAt).toISOString().slice(0, 10)})_`);
+    }
+
+    lines.push('', '## Progetti', '');
+    if (this.data.projects.length === 0) lines.push('- *(nessun progetto indicizzato)*');
+    for (const p of this.data.projects) {
+      const stack = p.stack.length ? ` · stack: \`${p.stack.join(', ')}\`` : '';
+      lines.push(`### ${p.name}`, `- Percorso: \`${p.root}\` · ${p.chatCount} chat${stack}`);
+      if (p.summary) lines.push(`- ${p.summary}`);
+      const pFacts = this.data.facts.filter((f) => f.scope === 'project' && f.projectRoot && sameProject(f.projectRoot, p.root));
+      for (const f of pFacts) lines.push(`- **[${f.category}]** ${f.text}`);
+      const pChats = this.data.chats.filter((c) => sameProject(c.projectRoot, p.root)).slice(0, 12);
+      if (pChats.length) {
+        lines.push('- **Chat recenti:**');
+        for (const c of pChats) {
+          const fails = c.failedAttempts?.length ? ` · _errori: ${squash(c.failedAttempts[0], 90)}_` : '';
+          lines.push(`  - \`${new Date(c.updatedAt).toISOString().slice(0, 10)}\` **${c.title}** (\`${c.chatId}\`) — ${c.summary}${fails}`);
+        }
+      }
+      lines.push('');
+    }
+    return lines.join('\n');
+  }
+
+  flush(): Promise<void> {
+    return this.writeQueue.then(() => undefined);
+  }
+}

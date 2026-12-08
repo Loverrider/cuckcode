@@ -1,0 +1,52 @@
+{
+  "id": "deepseek",
+  "label": "DeepSeek",
+  "url": "https://chat.deepseek.com/",
+  "default": true,
+  "group": "web",
+  "notes": "Best effort, NOT verified against the live logged-in page: textarea#chat-input, role=button send toggling aria-disabled, Stop = same button, answers in .ds-markdown, DeepThink block headed 'Thought for N seconds'. Use probe / picker when the page changes.",
+  "matches": ["https://chat.deepseek.com/*"],
+  "writer": "react-textarea",
+  "send": { "method": "button", "buttonEnableTimeoutMs": 3000 },
+  "selectors": {
+    "input": [
+      "textarea#chat-input",
+      "textarea[placeholder*='DeepSeek' i]",
+      "textarea[placeholder*='Message' i]",
+      "textarea[placeholder*='Messaggio' i]",
+      "textarea[placeholder*='发送消息']",
+      "textarea"
+    ],
+    "sendButton": [
+      "@near-input-last-button",
+      "button[aria-label*='Send' i]",
+      "[role='button'][aria-label*='Send' i]",
+      "button[type='submit']"
+    ],
+    "stopButton": [
+      "[aria-label*='Stop' i]",
+      "[title*='Stop' i]",
+      "[aria-label*='停止']",
+      "@near-input-last-button"
+    ],
+    "answer": [".ds-markdown", "div.markdown"],
+    "assistantMessage": ["@answer-ancestor"],
+    "reasoning": [".ds-think-content", "[class*='think-content' i]"],
+    "actionBar": ["@after-answer-buttons"],
+    "regenerateButton": [
+      "[aria-label*='Regenerate' i]",
+      "[aria-label*='Retry' i]",
+      "[aria-label*='重新生成']",
+      "[title*='Regenerate' i]"
+    ]
+  },
+  "reasoningHeaderPattern": "Thought for|Thinking|已深度思考|深度思考|思考中",
+  "completion": { "quietMs": 2500, "quietMsDeepThink": 8000, "startTimeoutMs": 45000, "timeoutMs": 240000, "timeoutMsDeepThink": 900000 },
+  "errorPatterns": { "busy": ["The server is busy", "服务器繁忙", "Server busy"] },
+  "humanCheck": {
+    "loginPathPatterns": ["/sign_in", "/sign-in", "/login"],
+    "loginSelectors": ["input[type='password']", "input[autocomplete='current-password']"],
+    "challengeTitlePatterns": ["Just a moment", "Attention Required", "请稍候"],
+    "challengeSelectors": ["iframe[src*='challenges.cloudflare.com']", ".cf-turnstile", "#challenge-form"]
+  }
+}
