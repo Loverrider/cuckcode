@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cuckCoDe/package-lock.json
+
+      - name: Repository hygiene
+        run: node scripts/check-hygiene.mjs
+
+      - name: cuckCoDe install
+        working-directory: cuckCoDe
+        run: npm ci
+
+      - name: cuckCoDe typecheck
+        working-directory: cuckCoDe
+        run: npm run typecheck
+
+      - name: cuckCoDe tests
+        working-directory: cuckCoDe
+        run: npm test
+
+      - name: cuckCoDe build
+        working-directory: cuckCoDe
+        run: npm run build
+
+      - name: Agent tests
+        working-directory: agent
+        run: npm test
+
+      - name: Web portal tests
+        working-directory: web-portal
+        shell: bash
+        run: node --test test.mjs communication/test/*.test.mjs
+
+      - name: Brave extension tests
+        working-directory: brave-extension
+        shell: bash
+        run: node --test test/extension.test.mjs
+
+      - name: Downloader tests
+        shell: bash
+        run: node --test scripts/test/*.test.mjs

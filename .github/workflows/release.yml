@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cuckCoDe/package-lock.json
+
+      - name: Install
+        working-directory: cuckCoDe
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: cuckCoDe
+        run: npm run typecheck
+
+      - name: Test
+        working-directory: cuckCoDe
+        run: npm test
+
+      - name: Build portable exe
+        working-directory: cuckCoDe
+        run: npm run dist
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @('cuckCoDe/release/cuckCoDe.exe', 'FirstSetup/FirstSetup-QWEN4.bat')
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+            '{0}  {1}' -f $hash, (Split-Path -Leaf $f)
+          }
+          [System.IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
+          Get-Content SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cuckCoDe/release/cuckCoDe.exe
+            FirstSetup/FirstSetup-QWEN4.bat
+            SHA256SUMS.txt
