@@ -32,6 +32,8 @@ cuckCoDe/.git.nested-backup/
 web-portal/.runtime/
 communication-sessions/
 .qwen4-sessions/
+_tmp/
+start-cuckCoDe.cmd
 
 # Secrets and local environment
 .env

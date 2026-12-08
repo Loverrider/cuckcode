@@ -1,11 +1,13 @@
 # FirstSetup-QWEN4 (Setup 1-click da PC vuoto)
 
 ## Come usarlo su un PC Windows nuovo
-1. Copia `FirstSetup-QWEN4.bat` sul PC nuovo (se hai gia scaricato `cuckCoDe.exe`, mettilo nella stessa cartella oppure lascialo in `Downloads`).
-2. Fai **doppio click su `FirstSetup-QWEN4.bat`** e premi **INVIO**.
-3. Attendi il download automatico (~24 GB totali, serve almeno ~27 GB liberi su disco).
-   - Se la connessione cade, rilancia `FirstSetup-QWEN4.bat`: **riprende esattamente dal punto in cui si era fermato**.
-4. A fine setup il server AI si avvia da solo e apre **cuckCoDe.exe** pronto all'uso.
+- **Se hai clonato il repository (`git clone`):** fai **doppio click su `setup.bat`** nella cartella principale del repo (installa tutto direttamente lì dentro).
+- **Se hai scaricato solo il file singolo dalla Release:**
+  1. Copia `FirstSetup-QWEN4.bat` sul PC nuovo (se hai gia scaricato `cuckCoDe.exe`, mettilo nella stessa cartella oppure lascialo in `Downloads`).
+  2. Fai **doppio click su `FirstSetup-QWEN4.bat`** e premi **INVIO**.
+- Attendi il download automatico (~24 GB totali, serve almeno ~27 GB liberi su disco).
+  - Se la connessione cade, rilancia `setup.bat` o `FirstSetup-QWEN4.bat`: **riprende esattamente dal punto in cui si era fermato**.
+- A fine setup il server AI si avvia da solo e apre **cuckCoDe.exe** pronto all'uso (se la release non e' scaricabile e hai clonato il repo con Node.js installato, compila `cuckCoDe.exe` automaticamente dai sorgenti).
 
 ## Cosa fa in automatico
 - Controlla/installa **Microsoft Visual C++ Redistributable x64** se manca su Windows.

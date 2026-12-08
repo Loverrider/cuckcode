@@ -49,6 +49,7 @@ flowchart LR
 | `/goal` | Modalità autonoma lunga: piano, checklist, implementazione, test, poi auto-audit obbligatorio prima di fermarsi. Disponibile anche nella CLI. |
 | Git worktree | Crea, cambia e rimuove branch `git worktree` (`cuck/<nome>`) dalla UI per isolare il lavoro dell'agente. |
 | Vault Brain | Indicizza un vault Markdown in stile Obsidian (BM25 più grafo dei link) e inietta nel prompt una piccola quantità di note rilevanti, con budget. Le note manuali sono in sola lettura; il write-back va solo in `_cuckCoDe/`. |
+| Memoria a lungo termine | Salva automaticamente fix verificati (`FAIL → edit → PASS`), vincoli utente e riepiloghi cross-chat (`memory_search`, `memory_read_chat`), più Working Memory di sessione e checklist `update_todo` resiliente con ripresa `"continua"`. |
 | Dettatura vocale offline | Dettatura dal microfono trascritta in locale con `whisper.cpp` su CPU, poi ripulita dal modello locale. |
 | Beast Mode | Elenca le app in esecuzione, lascia che il modello locale preselezioni quelle non necessarie e le chiude solo dopo la tua conferma, per liberare RAM e VRAM. |
 | Ricerca web | Tool `web_search` e `web_fetch` con protezione SSRF IPv4/IPv6; i risultati sono etichettati come dati esterni non fidati. |
@@ -64,17 +65,26 @@ flowchart LR
 
 Numeri di riferimento su RTX 3060 12 GB, 16 GB RAM, NVMe: 33-52 token/s in generazione con MTP speculative decoding, caricamento modello circa 14 s.
 
-## Avvio rapido (utenti)
+## Avvio rapido (1 click)
 
+### Opzione A — Clona il repository e apri `setup.bat`
+```powershell
+git clone https://github.com/Loverrider/cuckcode.git
+cd cuckcode
+.\setup.bat
+```
+Oppure fai semplicemente **doppio click su `setup.bat`** nella cartella clonata. Installa tutto direttamente nel repository clonato: runtime Visual C++ se manca, build di `llama.cpp` adatta alla tua GPU (CUDA / Vulkan / CPU), modello Qwen4 verificato con SHA256 (~24 GB, riprende se cade la linea), `cuckCoDe.exe` dall’ultima GitHub Release (o compilato automaticamente dai sorgenti se hai Node.js 22), avvia il server su `http://127.0.0.1:8080` e apre `cuckCoDe.exe`.
+
+### Opzione B — Installer standalone (senza Git né Node.js)
 1. Scarica `FirstSetup-QWEN4.bat` (e, se vuoi, `cuckCoDe.exe`) dall'[ultima release](https://github.com/Loverrider/cuckcode/releases/latest).
 2. Controlla i file con `SHA256SUMS.txt` della stessa release.
-3. Doppio click su `FirstSetup-QWEN4.bat` e premi Invio. Installa il runtime Visual C++ se manca, sceglie la build di `llama.cpp` per la tua GPU, scarica e verifica il modello, crea gli script di avvio, avvia il server su `http://127.0.0.1:8080` e apre cuckCoDe. Se il download si interrompe, rilancialo: riprende. Lo SHA256 del modello è verificato di default (`-SkipHash` lo salta). Può scaricare l'ultimo `cuckCoDe.exe` della release se non ce l'hai.
+3. Doppio click su `FirstSetup-QWEN4.bat` e premi Invio. Se il download si interrompe, rilancialo: riprende automaticamente.
 
-Opzioni utili: `-Yes` (nessuna domanda), `-InstallDir "<install-dir>"`, `-DryRun -Yes` (simulazione). Vedi `FirstSetup/LEGGIMI.txt`.
+Opzioni utili per `setup.bat` e `FirstSetup-QWEN4.bat`: `-Yes` (nessuna domanda), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulazione). Vedi `FirstSetup/LEGGIMI.txt`.
 
 **SmartScreen:** `cuckCoDe.exe` non è firmato digitalmente, quindi Windows mostra "Windows ha protetto il PC". Verifica lo SHA256, poi scegli "Ulteriori informazioni", "Esegui comunque".
 
-## Avvio rapido (dai sorgenti)
+## Avvio rapido (build manuale dai sorgenti)
 
 ```powershell
 git clone https://github.com/Loverrider/cuckcode.git
@@ -84,7 +94,7 @@ npm run build
 npm run dist      # exe portable in cuckCoDe\release\
 ```
 
-Modello e `llama.cpp` non sono nel repository. Esegui una volta `FirstSetup-QWEN4.bat`, oppure mettili tu in `<install-dir>`, poi usa i launcher nella radice:
+Modello e `llama.cpp` non sono tracciati in Git. Esegui una volta `setup.bat` (oppure mettili tu in `<install-dir>`), poi usa i launcher nella radice:
 
 - `start-all.cmd [cartella-progetto]` avvia il server, attende che sia pronto e apre l'agente CLI.
 - `start-server.cmd` avvia solo il server (chat web su `http://127.0.0.1:8080`, API compatibile OpenAI).

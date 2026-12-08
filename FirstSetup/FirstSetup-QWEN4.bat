@@ -695,6 +695,7 @@ if (Test-Path -LiteralPath $targetCuckExe) {
   Write-Ok "cuckCoDe.exe gia presente in $InstallDir."
 } else {
   $candidates = @(
+    (Join-Path $InstallDir "cuckCoDe\release\cuckCoDe.exe"),
     (Join-Path $batDir "cuckCoDe.exe"),
     (Join-Path $env:USERPROFILE "Downloads\cuckCoDe.exe"),
     (Join-Path $env:USERPROFILE "Desktop\cuckCoDe.exe")
@@ -748,6 +749,34 @@ if (Test-Path -LiteralPath $targetCuckExe) {
       Write-Warn "Release di cuckCoDe.exe non disponibile (ancora non pubblicata o rete assente): $($_.Exception.Message)"
     } finally {
       if (Test-Path -LiteralPath $dlTmp) { Remove-Item -LiteralPath $dlTmp -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not $cuckExeFound) {
+      # Fallback automatico da sorgenti se siamo in un git clone e Node.js/npm e' installato
+      $srcDir = Join-Path $InstallDir "cuckCoDe"
+      $srcPkg = Join-Path $srcDir "package.json"
+      $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+      if ((Test-Path -LiteralPath $srcPkg) -and $npmCmd) {
+        Write-Info "Sorgenti cuckCoDe trovati + Node.js presente: compilo cuckCoDe.exe in locale..."
+        Push-Location $srcDir
+        try {
+          if (-not (Test-Path -LiteralPath (Join-Path $srcDir "node_modules"))) {
+            & $npmCmd.Source ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci fallito (exit $LASTEXITCODE)" }
+          }
+          & $npmCmd.Source run dist
+          if ($LASTEXITCODE -ne 0) { throw "npm run dist fallito (exit $LASTEXITCODE)" }
+          $builtExe = Join-Path $srcDir "release\cuckCoDe.exe"
+          if (Test-Path -LiteralPath $builtExe) {
+            Copy-Item -LiteralPath $builtExe -Destination $targetCuckExe -Force
+            $cuckExeFound = $targetCuckExe
+            Write-Ok "cuckCoDe.exe compilato dai sorgenti e copiato in $targetCuckExe."
+          }
+        } catch {
+          Write-Warn "Compilazione locale di cuckCoDe.exe non riuscita: $($_.Exception.Message)"
+        } finally {
+          Pop-Location
+        }
+      }
     }
     if (-not $cuckExeFound) {
       Write-Warn "cuckCoDe.exe non ancora trovato in $InstallDir, Downloads o Desktop."

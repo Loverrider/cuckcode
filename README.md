@@ -49,6 +49,7 @@ flowchart LR
 | `/goal` | Long autonomous mode: plan, checklist, implement, run tests, then a mandatory self-audit before it stops. Also available in the CLI. |
 | Git worktree | Create, switch and remove `git worktree` branches (`cuck/<name>`) from the UI to isolate agent work. |
 | Vault Brain | Indexes an Obsidian-style Markdown vault (BM25 plus link graph) and injects a small, budgeted amount of relevant notes into the prompt. Manual notes are read-only; write-back goes to `_cuckCoDe/` only. |
+| Long-horizon memory | Persists verified `FAIL → edit → PASS` error fixes, user rules and cross-chat summaries locally (`memory_search`, `memory_read_chat`), plus session working memory and resilient `update_todo` checklist with `"continua"` resume. |
 | Offline voice dictation | Microphone dictation transcribed locally with `whisper.cpp` on CPU, then cleaned up by the local model. |
 | Beast Mode | Lists running apps, lets the local model pre-select ones you do not need, and closes them only after you confirm, to free RAM and VRAM. |
 | Web research | `web_search` and `web_fetch` tools with an IPv4/IPv6 SSRF guard; results are labelled as untrusted external data. |
@@ -64,17 +65,26 @@ flowchart LR
 
 Reference numbers on RTX 3060 12 GB, 16 GB RAM, NVMe: 33 to 52 tokens/s generation with MTP speculative decoding, model load about 14 s.
 
-## Quick start (end users)
+## Quick start (1-click)
 
+### Option A — Clone the repository and run `setup.bat`
+```powershell
+git clone https://github.com/Loverrider/cuckcode.git
+cd cuckcode
+.\setup.bat
+```
+Or simply **double-click `setup.bat`** in the cloned folder. It automatically targets the cloned directory, installs Visual C++ runtime if missing, picks the right `llama.cpp` build for your GPU (CUDA / Vulkan / CPU), downloads and SHA256-verifies the model (~24 GB, resumable), downloads `cuckCoDe.exe` from the latest GitHub Release (or builds it locally from source if Node.js 22 is installed), starts the server on `http://127.0.0.1:8080` and opens `cuckCoDe.exe`.
+
+### Option B — Standalone installer (no Git, no Node.js)
 1. Download `FirstSetup-QWEN4.bat` (and optionally `cuckCoDe.exe`) from the [latest release](https://github.com/Loverrider/cuckcode/releases/latest).
 2. Check the files against `SHA256SUMS.txt` from the same release.
-3. Double-click `FirstSetup-QWEN4.bat` and press Enter. It installs the Visual C++ runtime if missing, picks a `llama.cpp` build for your GPU, downloads and verifies the model, writes the launch scripts, starts the server on `http://127.0.0.1:8080` and opens cuckCoDe. If the download stops, run it again: it resumes. The model SHA256 is verified by default (`-SkipHash` skips it). It can fetch the latest release `cuckCoDe.exe` if you do not have it.
+3. Double-click `FirstSetup-QWEN4.bat` and press Enter. If the download stops, run it again: it resumes automatically.
 
-Useful options: `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-DryRun -Yes` (simulate). See `FirstSetup/LEGGIMI.txt` (Italian).
+Useful options for both `setup.bat` and `FirstSetup-QWEN4.bat`: `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulate). See `FirstSetup/LEGGIMI.txt` (Italian).
 
 **SmartScreen:** `cuckCoDe.exe` is not code-signed, so Windows shows "Windows protected your PC". Verify the SHA256, then choose "More info", "Run anyway".
 
-## Quick start (from source)
+## Quick start (manual build from source)
 
 ```powershell
 git clone https://github.com/Loverrider/cuckcode.git
@@ -84,7 +94,7 @@ npm run build
 npm run dist      # portable exe in cuckCoDe\release\
 ```
 
-The model and `llama.cpp` are not in the repository. Run `FirstSetup-QWEN4.bat` once, or place them under `<install-dir>` yourself, then use the launchers in the repository root:
+The model and `llama.cpp` are not stored in Git. Run `setup.bat` once (or place them under `<install-dir>` yourself), then use the launchers in the repository root:
 
 - `start-all.cmd [project-folder]` starts the server, waits until it is ready and opens the CLI agent.
 - `start-server.cmd` starts only the server (web chat at `http://127.0.0.1:8080`, OpenAI-compatible API).
