@@ -39,21 +39,3 @@ jobs:
       - name: cuckCoDe build
         working-directory: cuckCoDe
         run: npm run build
-
-      - name: Agent tests
-        working-directory: agent
-        run: npm test
-
-      - name: Web portal tests
-        working-directory: web-portal
-        shell: bash
-        run: node --test test.mjs communication/test/*.test.mjs
-
-      - name: Brave extension tests
-        working-directory: brave-extension
-        shell: bash
-        run: node --test test/extension.test.mjs
-
-      - name: Downloader tests
-        shell: bash
-        run: node --test scripts/test/*.test.mjs

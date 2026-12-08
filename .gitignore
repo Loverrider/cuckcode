@@ -4,7 +4,6 @@
 models/
 llama.cpp/
 whisper/
-workspace/
 
 # Binaries, model weights, archives, audio
 *.exe
@@ -24,14 +23,8 @@ cuckCoDe/dist/
 cuckCoDe/release/
 cuckCoDe/artifacts/
 cuckCoDe/.vitest/
-brave-extension/store-package/
-# Former nested repo of cuckCoDe (empty, kept locally as a backup)
-cuckCoDe/.git.nested-backup/
 
-# Runtime state, sessions, tokens
-web-portal/.runtime/
-communication-sessions/
-.qwen4-sessions/
+# Runtime state and local launchers
 _tmp/
 start-cuckCoDe.cmd
 

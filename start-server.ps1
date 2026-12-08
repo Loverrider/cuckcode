@@ -1,11 +1,9 @@
 ﻿param(
   [int]$Port = 8080,
-  [int]$PortalPort = 8088,
   [int]$CtxSize = 65536,
   [int]$Threads = 8,
   [int]$NCpuMoe = -1,
-  [switch]$NoMtp,
-  [switch]$NoPortal
+  [switch]$NoMtp
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,25 +29,8 @@ Write-Host "==============================================================" -For
 Write-Host "  Modello:  $ModelPath"
 Write-Host "  Engram:   $PlePath (NVMe mmap + lazy-mode on)"
 Write-Host "  API/UI:   http://127.0.0.1:$Port"
-Write-Host "  Portal:   http://127.0.0.1:$PortalPort (Internet + File Locali + Dettatore)"
 Write-Host "  Context:  $CtxSize | Threads: $Threads | MTP: $(-not $NoMtp)"
 Write-Host "==============================================================" -ForegroundColor Cyan
-
-# Avvia automaticamente il Web Portal (Internet + File Locali + Dettatore) su :8088 se non gia attivo
-$PortalScript = Join-Path $Root "web-portal\server.mjs"
-if (-not $NoPortal -and (Test-Path $PortalScript)) {
-  $portalUp = $false
-  try {
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:$PortalPort/api/status" -TimeoutSec 1 -ErrorAction Stop
-    $portalUp = $true
-  } catch {}
-  if (-not $portalUp) {
-    $env:QWEN4_URL = "http://127.0.0.1:$Port"
-    $env:QWEN4_PORTAL_PORT = "$PortalPort"
-    Start-Process -FilePath "node" -ArgumentList @($PortalScript) -WindowStyle Hidden
-    Write-Host "  Web Portal avviato in background su http://127.0.0.1:$PortalPort" -ForegroundColor Green
-  }
-}
 
 $argsList = @(
   "-m", $ModelPath,

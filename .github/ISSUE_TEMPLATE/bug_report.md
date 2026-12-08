@@ -5,7 +5,7 @@ labels: bug
 ---
 
 **Component**
-cuckCoDe / agent CLI / web-portal / brave-extension / FirstSetup
+cuckCoDe / llama.cpp server / FirstSetup
 
 **Version** (release tag or commit)
 

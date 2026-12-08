@@ -11,6 +11,6 @@ labels: enhancement
 **Alternatives considered**
 
 **Component**
-cuckCoDe / agent CLI / web-portal / brave-extension / FirstSetup
+cuckCoDe / llama.cpp server / FirstSetup
 
 Note: new dependencies need a discussion first.

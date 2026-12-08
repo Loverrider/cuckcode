@@ -27,14 +27,6 @@ const SECRETS = [
   { name: 'Slack token', re: new RegExp('xo' + 'x[bp]-') },
 ];
 
-// The secret redaction filter, its protocol doc and its tests must contain secret-shaped patterns and
-// obviously fake fixtures by design. Only the SECRET checks are skipped for them; personal markers still apply.
-const SECRET_ALLOWLIST = new Set([
-  'web-portal/communication/secret-filter.mjs',
-  'web-portal/communication/PROTOCOL.md',
-  'web-portal/communication/test/secret-filter.test.mjs',
-]);
-
 let files;
 try {
   files = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
@@ -69,8 +61,7 @@ for (const file of files) {
   const buf = readFileSync(file);
   if (buf.subarray(0, 8000).includes(0)) continue; // binary content
   const text = buf.toString('utf8');
-  const checks = SECRET_ALLOWLIST.has(file) ? PERSONAL : [...PERSONAL, ...SECRETS];
-  for (const { name, re } of checks) {
+  for (const { name, re } of [...PERSONAL, ...SECRETS]) {
     if (re.test(text)) add(file, 'contains ' + name);
   }
 }

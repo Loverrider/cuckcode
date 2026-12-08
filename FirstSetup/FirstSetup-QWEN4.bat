@@ -553,12 +553,10 @@ Write-Step "4/6 - Creazione file di avvio e configurazione per cuckCoDe.exe"
 $startServerPs1 = @"
 param(
   [int]`$Port = $SERVER_PORT,
-  [int]`$PortalPort = 8088,
   [int]`$CtxSize = $ctxSize,
   [int]`$Threads = $threads,
   [int]`$NCpuMoe = -1,
-  [switch]`$NoMtp,
-  [switch]`$NoPortal
+  [switch]`$NoMtp
 )
 
 `$ErrorActionPreference = "Stop"
@@ -586,22 +584,6 @@ Write-Host "  Engram:   `$PlePath (SSD mmap + lazy-mode on)"
 Write-Host "  API/UI:   http://127.0.0.1:`$Port"
 Write-Host "  Context:  `$CtxSize | Threads: `$Threads | MTP: `$(-not `$NoMtp)"
 Write-Host "==============================================================" -ForegroundColor Cyan
-
-# Web Portal opzionale (solo se presente + Node.js installato)
-`$PortalScript = Join-Path `$Root "web-portal\server.mjs"
-if (-not `$NoPortal -and (Test-Path -LiteralPath `$PortalScript) -and (Get-Command node -ErrorAction SilentlyContinue)) {
-  `$portalUp = `$false
-  try {
-    `$null = Invoke-RestMethod -Uri "http://127.0.0.1:`$PortalPort/api/status" -TimeoutSec 1 -ErrorAction Stop
-    `$portalUp = `$true
-  } catch {}
-  if (-not `$portalUp) {
-    `$env:QWEN4_URL = "http://127.0.0.1:`$Port"
-    `$env:QWEN4_PORTAL_PORT = "`$PortalPort"
-    Start-Process -FilePath "node" -ArgumentList @("``"`$PortalScript``"") -WindowStyle Hidden
-    Write-Host "  Web Portal avviato in background su http://127.0.0.1:`$PortalPort" -ForegroundColor Green
-  }
-}
 
 `$argsList = @(
   "-m", `$ModelPath,

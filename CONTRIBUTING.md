@@ -16,22 +16,18 @@ Run all suites before opening a pull request:
 
 ```powershell
 cd cuckCoDe; npm ci; npm run typecheck; npm test; npm run build
-cd ..\agent; npm test
-cd ..\web-portal; node --test test.mjs communication/test/*.test.mjs
-cd ..\brave-extension; node --test test/extension.test.mjs
-cd ..; node --test scripts/test/*.test.mjs
-node scripts/check-hygiene.mjs
+cd ..; node scripts/check-hygiene.mjs
 ```
 
-If PowerShell's ExecutionPolicy blocks `npm`, call `npm.cmd` instead. In PowerShell, the `node --test` globs above are expanded by Node on recent versions; in doubt, run them from Git Bash.
+If PowerShell's ExecutionPolicy blocks `npm`, call `npm.cmd` instead.
 
 ## Style
 
-- Keep the existing conventions of the component you touch (TypeScript in `cuckCoDe/`, dependency-free ES modules in `agent/`, `web-portal/` and `brave-extension/`).
+- Keep the existing conventions of the component you touch (TypeScript in `cuckCoDe/`, PowerShell/Batch in `FirstSetup/` and root launchers).
 - No new dependencies without discussing them in an issue first.
 - Bug fixes need a test that fails before the fix.
 - Do not commit binaries, models, build output or personal paths. `node scripts/check-hygiene.mjs` checks this and runs in CI.
-- Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix(agent): ...`, `feat(cuckcode): ...`).
+- Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix(cuckcode): ...`, `feat(setup): ...`).
 
 ## Pull request checklist
 

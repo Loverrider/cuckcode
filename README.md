@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Loverrider/cuckcode/actions/workflows/ci.yml/badge.svg)](https://github.com/Loverrider/cuckcode/actions/workflows/ci.yml)
 
-cuckCoDe is a Windows desktop coding assistant (Electron) that talks to a language model running on your own PC through `llama.cpp`. It reads and edits files in a workspace you pick, runs tests and commands after your approval, and keeps everything on loopback: no cloud account, no API key. The repository also contains a dependency-free CLI agent (`qwen4-code`), a local web portal and a Brave extension that let the local model consult a web AI. The tested setup is a 35B mixture-of-experts Qwen model quantized to fit an NVIDIA GPU with 12 GB of VRAM.
+cuckCoDe is a Windows desktop coding assistant (Electron) that talks to a language model running on your own PC through `llama.cpp`. It reads and edits files in a workspace you pick, runs tests and commands after your approval, and keeps everything on loopback: no cloud account, no API key. The tested setup is a 35B mixture-of-experts Qwen model quantized to fit an NVIDIA GPU with 12 GB of VRAM.
 
 The cuckCoDe interface is currently in Italian.
 
@@ -22,23 +22,13 @@ Screenshots use mock demo data.
 flowchart LR
   subgraph PC["Your PC (loopback only)"]
     IDE["cuckCoDe<br/>Electron IDE and agent"]
-    CLI["agent/<br/>qwen4-code CLI"]
     LLM["llama.cpp server<br/>127.0.0.1:8080"]
-    PORTAL["web-portal<br/>127.0.0.1:8088"]
-    COMM["/communication bridge"]
-    EXT["brave-extension<br/>MV3"]
+    STT["whisper.cpp<br/>offline voice dictation"]
     VAULT[("Vault<br/>Markdown notes")]
   end
-  WEBAI["Web AI in Brave"]
   IDE -->|OpenAI API| LLM
-  CLI -->|OpenAI API| LLM
-  PORTAL -->|proxy and web UI| LLM
-  PORTAL --- COMM
-  COMM <-->|/communication/* only| EXT
-  EXT <--> WEBAI
-  CLI -->|/communication| COMM
+  IDE -->|local CLI| STT
   IDE -.->|read-only notes| VAULT
-  CLI -.->|QWEN4_VAULT| VAULT
 ```
 
 ## Features
@@ -46,14 +36,13 @@ flowchart LR
 | Feature | What it does |
 |---|---|
 | Agent loop | Tool-calling loop with file, search, git and command tools; writes and commands need approval unless you turn on auto-approve. |
-| `/goal` | Long autonomous mode: plan, checklist, implement, run tests, then a mandatory self-audit before it stops. Also available in the CLI. |
+| `/goal` | Long autonomous mode: plan, checklist, implement, run tests, then a mandatory self-audit before it stops. |
 | Git worktree | Create, switch and remove `git worktree` branches (`cuck/<name>`) from the UI to isolate agent work. |
 | Vault Brain | Indexes an Obsidian-style Markdown vault (BM25 plus link graph) and injects a small, budgeted amount of relevant notes into the prompt. Manual notes are read-only; write-back goes to `_cuckCoDe/` only. |
 | Long-horizon memory | Persists verified `FAIL → edit → PASS` error fixes, user rules and cross-chat summaries locally (`memory_search`, `memory_read_chat`), plus session working memory and resilient `update_todo` checklist with `"continua"` resume. |
 | Offline voice dictation | Microphone dictation transcribed locally with `whisper.cpp` on CPU, then cleaned up by the local model. |
 | Beast Mode | Lists running apps, lets the local model pre-select ones you do not need, and closes them only after you confirm, to free RAM and VRAM. |
 | Web research | `web_search` and `web_fetch` tools with an IPv4/IPv6 SSRF guard; results are labelled as untrusted external data. |
-| `/communication` bridge | The local model consults a web AI (DeepSeek, Gemini...) open in Brave via the extension, with a live dashboard at `http://127.0.0.1:8088/communication`. |
 
 ## Requirements
 
@@ -94,38 +83,20 @@ npm run build
 npm run dist      # portable exe in cuckCoDe\release\
 ```
 
-The model and `llama.cpp` are not stored in Git. Run `setup.bat` once (or place them under `<install-dir>` yourself), then use the launchers in the repository root:
-
-- `start-all.cmd [project-folder]` starts the server, waits until it is ready and opens the CLI agent.
-- `start-server.cmd` starts only the server (web chat at `http://127.0.0.1:8080`, OpenAI-compatible API).
-- `start-agent.cmd [project-folder]` opens only the CLI agent.
-- `node web-portal\server.mjs` starts the web portal on port 8088.
-
-### CLI agent commands
-
-`/goal`, `/plan`, `/approve`, `/code`, `/review`, `/debug`, `/ask`, `/grill-me`, `/boost`, `/compact`, `/think`, `/auto`, `/cd`, `/status`, `/save`, `/resume`, `/communication`, `/clear`, `/help`, `/exit`. Type `/help` in the CLI for descriptions.
+The model and `llama.cpp` are not stored in Git. Run `setup.bat` once (or place them under `<install-dir>` yourself), then start the server directly with `start-server.cmd` (or open `cuckCoDe.exe` and let it start `start-server.ps1` automatically on `http://127.0.0.1:8080`).
 
 ### Vault configuration
 
 - `CUCK_DEFAULT_VAULT`: default vault for cuckCoDe (none if unset).
-- `QWEN4_VAULT`: vault used by the CLI agent.
 - `CUCK_REAL_VAULT`: opt-in, enables tests/E2E against a real vault.
 - Optional `<vault>/.cuckcode-vault.json` maps top-level folders to areas: `{ "areas": { "<folder>": "web|codice|agenti|ai|sicurezza|giochi" } }`.
 - Running a vault's `vault-context.cjs` is opt-in: enable `vaultUseContextScript` (default off). It only runs for the global vault you explicitly approved, never for vaults discovered from a repo's `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`.
-
-### Brave extension
-
-Load `brave-extension/` from `brave://extensions` (Developer mode, "Load unpacked"). To build the store package: `node brave-extension/scripts/pack-store.mjs`, output in `brave-extension/store-package/` (manifest without `key`). The extension only talks to `/communication/*`; see `web-portal/communication/PROTOCOL.md`.
 
 ## Running the tests
 
 ```powershell
 cd cuckCoDe; npm ci; npm run typecheck; npm test; npm run build
-cd ..\agent; npm test
-cd ..\web-portal; node --test test.mjs communication/test/*.test.mjs
-cd ..\brave-extension; node --test test/extension.test.mjs
-cd ..; node --test scripts/test/*.test.mjs
-node scripts/check-hygiene.mjs
+cd ..; node scripts/check-hygiene.mjs
 ```
 
 Use `npm.cmd` if PowerShell's ExecutionPolicy blocks `npm`. CI runs the same steps on `windows-latest`. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -136,7 +107,7 @@ The default model is `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ2_S`, 12
 
 ## Security
 
-Everything listens on `127.0.0.1`. Electron runs sandboxed with context isolation, terminal and agent commands share one command filter, tool/web/vault output is treated as untrusted data, and the web portal's mutating endpoints need a per-process token. Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+Everything listens on `127.0.0.1`. Electron runs sandboxed with context isolation, terminal and agent commands share one command filter, and tool/web/vault output is treated as untrusted data. Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## License
 
