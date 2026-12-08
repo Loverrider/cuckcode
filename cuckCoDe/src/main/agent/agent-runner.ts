@@ -58,6 +58,14 @@ import { isAllowlistedBuildCommand, isReadOnlyCommand, wrapUntrusted } from './s
 import { decideStepThinking, splitThink, type ThinkInput } from './thinking';
 import { normalizeToolCalls, toWireToolCall, type ParsedToolCall } from './tool-parser';
 import { formatExplorerResult, runExplorer } from './explorer';
+import {
+  buildCreateTodoNudge,
+  buildResumeContext,
+  buildStaleTodoNudge,
+  buildTodoSyncGatePrompt,
+  isContinueMessage,
+  todoStats,
+} from './todo-state';
 import { extractExplicitUserRules, SessionWorkingMemory } from './working-memory';
 import {
   coerceArgs,
@@ -118,6 +126,10 @@ interface TurnToolState {
   probesSinceEdit: number;
   lastCmdErrKey: string;
   sameCmdErrStreak: number;
+  progressSinceTodo: number;
+  todoUpdatedThisTurn: boolean;
+  staleTodoNudges: number;
+  createTodoNudged: boolean;
 }
 
 function isCodeFilePath(filePath: string | null | undefined): boolean {
@@ -244,10 +256,14 @@ interface ChatMeta {
   id: string;
   projectRoot: string | null;
   createdAt: number;
+  /** Timestamp of the last real message/turn activity (never bumped by opening, switching or renaming). */
+  updatedAt: number;
   title: string;
   titleCustom: boolean;
   /** true once a file exists on disk (empty chats are never written). */
   persisted: boolean;
+  /** true when messages/title changed since the last disk write. */
+  dirty: boolean;
 }
 
 interface TurnOptions {
@@ -281,7 +297,7 @@ export class AgentRunner {
   private current: Promise<void> | null = null;
   private readonly sessions: SessionStore;
   private readonly chats: ChatStore;
-  private chat: ChatMeta = { id: newChatId(), projectRoot: null, createdAt: Date.now(), title: '', titleCustom: false, persisted: false };
+  private chat: ChatMeta = { id: newChatId(), projectRoot: null, createdAt: Date.now(), updatedAt: Date.now(), title: '', titleCustom: false, persisted: false, dirty: false };
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   // ---- Message queue (FIFO when running; cleared on stop, drained automatically on turn end)
   private queue: Array<{ item: QueuedMessage; resolve: () => void }> = [];
@@ -295,6 +311,7 @@ export class AgentRunner {
   private vaultText = '';
   private memoryRecallText = '';
   private turnWorkingMemoryText = '';
+  private turnResumeText = '';
   private readonly workingMemory = new SessionWorkingMemory();
   private readonly tracker = new FailureTracker();
   private readonly touched = new Map<string, { added: number; deleted: number }>();
@@ -494,7 +511,8 @@ export class AgentRunner {
     else await this.flushSave();
     this.assertCanSwitch();
     this.resetConversation();
-    this.chat = { id: newChatId(), projectRoot, createdAt: Date.now(), title: '', titleCustom: false, persisted: false };
+    const now = Date.now();
+    this.chat = { id: newChatId(now), projectRoot, createdAt: now, updatedAt: now, title: '', titleCustom: false, persisted: false, dirty: false };
     this.finishChatSwitch();
     return this.getActiveChat();
   }
@@ -523,9 +541,11 @@ export class AgentRunner {
       id: file.id,
       projectRoot: file.projectRoot,
       createdAt: file.createdAt,
+      updatedAt: file.updatedAt,
       title: file.title,
       titleCustom: file.titleCustom === true,
       persisted: true,
+      dirty: false,
     };
     this.finishChatSwitch();
     return this.getActiveChat();
@@ -535,6 +555,7 @@ export class AgentRunner {
   async renameActiveChat(title: string): Promise<void> {
     this.chat.title = cleanTitle(title);
     this.chat.titleCustom = true;
+    this.chat.dirty = true;
     if (this.chat.persisted) await this.flushSave();
     else this.opts.onChatChanged?.();
   }
@@ -554,6 +575,7 @@ export class AgentRunner {
     this.vaultText = '';
     this.memoryRecallText = '';
     this.turnWorkingMemoryText = '';
+    this.turnResumeText = '';
     this.workingMemory.reset();
     this.baseSystemPrompt = null;
     this.baseSystemKey = '';
@@ -614,6 +636,7 @@ export class AgentRunner {
   private async writeChat(): Promise<void> {
     const chat = this.chat;
     if (this.ui.length === 0 && !chat.persisted) return;
+    if (chat.persisted && !chat.dirty) return;
     const projectRoot = chat.projectRoot ?? this.projectKey();
     if (!projectRoot) return;
     chat.projectRoot = projectRoot;
@@ -625,7 +648,7 @@ export class AgentRunner {
       title: chat.title,
       titleCustom: chat.titleCustom,
       createdAt: chat.createdAt,
-      updatedAt: Date.now(),
+      updatedAt: chat.updatedAt,
       messages: this.messages,
       ui: this.ui,
       todos: this.state.todos,
@@ -637,6 +660,7 @@ export class AgentRunner {
     try {
       await this.chats.save(file);
       chat.persisted = true;
+      chat.dirty = false;
       void this.opts.memory?.recordChat(file).catch(() => undefined);
       if (this.chat === chat) this.opts.onChatChanged?.();
     } catch {
@@ -678,6 +702,8 @@ export class AgentRunner {
     this.refreshContext();
     this.opts.emit({ type: 'messages:reset', messages: this.getMessages() });
     this.emitState();
+    this.chat.dirty = true;
+    this.chat.updatedAt = Date.now();
     this.scheduleSave();
   }
 
@@ -1064,6 +1090,11 @@ export class AgentRunner {
   private async turn(userText: string, o: TurnOptions): Promise<TurnOutcome> {
     const signal = this.abortCtl?.signal ?? new AbortController().signal;
     this.messages = sanitizeHistoryForNextUser(this.messages);
+    const prevTail = this.messages[this.messages.length - 1];
+    const wasInterrupted = Boolean(
+      prevTail && prevTail.role === 'assistant' && /^\[(?:Turno|Risposta) precedente interrott/i.test(prevTail.content),
+    );
+    const hadPriorWork = this.messages.length > 0 || this.state.todos.length > 0 || this.touched.size > 0 || this.workingMemory.hasEditedFiles();
     this.messages.push({ role: 'user', content: userText });
     if (o.showUser) {
       this.addUi({ id: randomUUID(), kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
@@ -1092,8 +1123,17 @@ export class AgentRunner {
     await this.prepareVault(userText, o);
     this.memoryRecallText =
       this.opts.memory?.buildTurnRecall(o.vaultPrompt ?? userText, this.projectKey(), this.chat.id, [...this.touched.keys()]) ?? '';
-    // Snapshot working memory once at turn start so the request prefix stays byte-identical across tool rounds (KV cache reuse).
+    // Snapshot working memory & resume directive once at turn start so the request prefix stays byte-identical across tool rounds (KV cache reuse).
     this.turnWorkingMemoryText = this.workingMemory.renderPromptBlock();
+    this.turnResumeText =
+      o.showUser && hadPriorWork && isContinueMessage(userText)
+        ? buildResumeContext({
+            todos: this.state.todos,
+            hasEditedFiles: this.touched.size > 0 || this.workingMemory.hasEditedFiles(),
+            wasInterrupted,
+            goalText: this.state.goal?.text ?? null,
+          })
+        : '';
 
     const thinkInput: ThinkInput = {
       think: this.state.think,
@@ -1117,6 +1157,7 @@ export class AgentRunner {
     let verifiedAfterLastEdit = false;
     let lastCommandFailed = false;
     let verificationNudges = 0;
+    let todoSyncNudges = 0;
     const readOnly = modeMeta(this.state.mode).readOnly;
     const turnToolState: TurnToolState = {
       readOnly,
@@ -1125,6 +1166,10 @@ export class AgentRunner {
       probesSinceEdit: 0,
       lastCmdErrKey: '',
       sameCmdErrStreak: 0,
+      progressSinceTodo: 0,
+      todoUpdatedThisTurn: false,
+      staleTodoNudges: 0,
+      createTodoNudged: false,
     };
     try {
       for (;;) {
@@ -1168,6 +1213,26 @@ export class AgentRunner {
             step.afterCodeRead = false;
             step.afterFailure = lastCommandFailed;
             this.messages.push({ role: 'user', content: buildVerificationGatePrompt([...touchedCodeFiles], lastCommandFailed) });
+            continue;
+          }
+          // Todo sync gate: if code was modified and verified while an existing checklist stayed untouched with open items,
+          // force one quick update_todo sync before closing so the UI never stays stuck at 0/N.
+          if (
+            !readOnly &&
+            this.state.mode !== 'goal' &&
+            this.state.todos.length > 0 &&
+            todoStats(this.state.todos).done < this.state.todos.length &&
+            !turnToolState.todoUpdatedThisTurn &&
+            touchedCodeFiles.size > 0 &&
+            verifiedAfterLastEdit &&
+            !lastCommandFailed &&
+            !hadTimeoutOnTurn &&
+            todoSyncNudges < 1
+          ) {
+            todoSyncNudges++;
+            step.afterCodeRead = false;
+            step.afterFailure = false;
+            this.messages.push({ role: 'user', content: buildTodoSyncGatePrompt(this.state.todos) });
             continue;
           }
           return { text: finalText, aborted: false, failed: false };
@@ -1289,8 +1354,12 @@ export class AgentRunner {
     if (this.turnWorkingMemoryText) {
       extras.push(this.turnWorkingMemoryText);
     }
+    if (this.turnResumeText) {
+      extras.push(this.turnResumeText);
+    }
     if (todosSig && todosSig !== this.baseTodosSig) {
-      extras.push(['Checklist corrente:', ...this.state.todos.map((t) => `- [${t.status}] ${t.title}`)].join('\n'));
+      const st = todoStats(this.state.todos);
+      extras.push([`Checklist corrente (${st.done}/${st.total}):`, ...this.state.todos.map((t) => `- [${t.status}] ${t.title}`)].join('\n'));
     }
     if (extras.length > 0) {
       for (let i = msgs.length - 1; i >= 1; i--) {
@@ -1553,9 +1622,12 @@ export class AgentRunner {
       chatId: this.chat.id,
       project: this.projectName(),
       idleTimeoutMs: this.opts.commandIdleTimeoutMs,
+      getTodos: () => this.state.todos,
       setTodos: (items: TodoItem[]) => {
         this.state.todos = items;
+        this.chat.dirty = true;
         this.emitState();
+        this.scheduleSave();
       },
       explore: (question: string) => this.runExplore(question, signal, card.id),
     });
@@ -1608,6 +1680,7 @@ export class AgentRunner {
         if (!isReadOnlyCommand(command)) {
           this.commandLog.push(command.replace(/\s+/g, ' ').trim().slice(0, 200));
           this.workingMemory.recordCommandSuccess(command);
+          turnState.progressSinceTodo++;
         }
         const fixed = this.tracker.recordSuccess(command, res.output);
         if (fixed) await this.createFixDraft(fixed, signal);
@@ -1632,12 +1705,30 @@ export class AgentRunner {
       editedFile = file;
       if (isCodeFilePath(file)) editedCodeFile = file;
       syntaxErrors = res.syntax?.status === 'errors';
+      turnState.progressSinceTodo++;
+    } else if (call.name === 'update_todo' && res.status === 'done') {
+      turnState.progressSinceTodo = 0;
+      turnState.todoUpdatedThisTurn = true;
     } else if (call.name === 'memory_save' && res.status === 'done') {
       const txt = typeof args.text === 'string' ? args.text : '';
       const cat = typeof args.category === 'string' ? (args.category as import('../../shared/types').MemoryCategory) : 'fact';
       if (txt) this.workingMemory.recordLearnedFact(cat, txt);
     } else if (res.status === 'done' && (call.name === 'delegate_explore' || (call.name === 'read_file' && isCodeFilePath(String(args.path ?? ''))))) {
       readCode = true;
+    }
+
+    if (!turnState.readOnly && res.status === 'done' && (call.name === 'edit_file' || call.name === 'write_file' || call.name === 'run_command')) {
+      if (this.state.todos.length > 0 && todoStats(this.state.todos).done < this.state.todos.length && turnState.progressSinceTodo >= 3 && turnState.staleTodoNudges < 2) {
+        const nudge = buildStaleTodoNudge(this.state.todos, turnState.progressSinceTodo);
+        if (nudge) {
+          output = `${output}\n\n${nudge}`;
+          turnState.progressSinceTodo = 0;
+          turnState.staleTodoNudges++;
+        }
+      } else if (this.state.todos.length === 0 && turnState.progressSinceTodo >= 4 && !turnState.createTodoNudged) {
+        output = `${output}\n\n${buildCreateTodoNudge(turnState.progressSinceTodo)}`;
+        turnState.createTodoNudged = true;
+      }
     }
 
     this.updateUi(card.id, {
@@ -1852,6 +1943,10 @@ export class AgentRunner {
   private addUi(msg: UiMessage): void {
     if (!this.chat.projectRoot) this.chat.projectRoot = this.projectKey(); // pinned at the first message
     this.ui.push(msg);
+    this.chat.dirty = true;
+    if (msg.kind === 'user' || msg.kind === 'assistant' || msg.kind === 'tool') {
+      this.chat.updatedAt = msg.ts || Date.now();
+    }
     this.opts.emit({ type: 'message:add', message: { ...msg } as UiMessage });
     this.scheduleSave();
   }
@@ -1860,6 +1955,8 @@ export class AgentRunner {
     const target = this.ui.find((m) => m.id === id);
     if (!target) return;
     Object.assign(target, patch);
+    this.chat.dirty = true;
+    this.chat.updatedAt = Date.now();
     this.opts.emit({ type: 'message:update', id, patch: { ...patch } });
     this.scheduleSave();
   }

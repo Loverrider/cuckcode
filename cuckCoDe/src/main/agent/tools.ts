@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import type { LessonDraft, Mode, Settings, TodoItem, TodoStatus, ToolDiff } from '../../shared/types';
+import type { LessonDraft, Mode, Settings, TodoItem, ToolDiff } from '../../shared/types';
 import type { GitService } from '../services/git-service';
 import { lineDiff } from '../vault/line-diff';
 import { truncateMiddle } from './context';
@@ -12,6 +12,7 @@ import { diagnosticsLanguage, formatDiagnostics, runSyntaxDiagnostics, type Diag
 import { formatPowerShellHints, powerShellHints } from './ps-hints';
 import { isReadOnlyCommand, SecurityError, toRelative } from './security';
 import { runPowerShell } from './shell';
+import { applyTodoUpdate, formatTodoUpdateMessage } from './todo-state';
 import { runWebFetch, runWebSearch, type WebToolDeps } from './web-tools';
 
 export type ToolName =
@@ -137,7 +138,8 @@ const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'update_todo',
     mutating: false,
-    description: 'Sostituisce la checklist visibile dei passi del task o del /goal.',
+    description:
+      'Crea o aggiorna la checklist visibile dei passi del task. Supporta sia lista completa (`mode: "replace"`, default) sia aggiornamento parziale di singole voci (`mode: "merge"`). Usa `status`: `pending` | `in_progress` | `done`. Aggiornala ogni volta che completi un passo.',
     parameters: {
       type: 'object',
       properties: {
@@ -146,12 +148,15 @@ const TOOL_SPECS: ToolSpec[] = [
           items: {
             type: 'object',
             properties: {
+              id: { type: 'string', description: 'ID opzionale della voce esistente (es. "todo-1") per aggiornamenti mirati.' },
               title: { type: 'string' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
             },
             required: ['title', 'status'],
           },
         },
+        mode: { type: 'string', enum: ['replace', 'merge'], description: 'replace = lista completa; merge = aggiorna solo le voci passate senza cancellare le altre.' },
+        clear: { type: 'boolean', description: 'Imposta true solo se vuoi svuotare intenzionalmente l’intera checklist con items: [].' },
       },
       required: ['items'],
     },
@@ -470,6 +475,7 @@ export interface ToolContext {
   settings: Settings;
   signal: AbortSignal;
   git: GitService;
+  getTodos?(): readonly TodoItem[];
   setTodos(items: TodoItem[]): void;
   onSpawn?(child: ChildProcess): void;
   /** Vault Brain host for vault_* tools (undefined = inactive). */
@@ -1106,19 +1112,8 @@ async function vaultTool(name: string, args: Record<string, unknown>, ctx: ToolC
   );
 }
 
-function normalizeTodoStatus(value: unknown): TodoStatus {
-  const s = String(value ?? '').toLowerCase().replace(/[\s-]+/g, '_');
-  if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished') return 'done';
-  if (s === 'in_progress' || s === 'inprogress' || s === 'working' || s === 'active') return 'in_progress';
-  return 'pending';
-}
-
 export function normalizeTodos(items: unknown): TodoItem[] {
-  if (!Array.isArray(items)) throw new Error('Argomento items deve essere un array.');
-  return items.slice(0, 50).map((raw, i) => {
-    const it = (raw && typeof raw === 'object' ? raw : { title: String(raw) }) as Record<string, unknown>;
-    return { id: `todo-${i + 1}`, title: String(it.title ?? it.text ?? '').slice(0, 200) || `Passo ${i + 1}`, status: normalizeTodoStatus(it.status) };
-  });
+  return applyTodoUpdate([], items, { mode: 'replace', clear: true }).todos;
 }
 
 async function gitStatusTool(ctx: ToolContext): Promise<ToolResult> {
@@ -1206,9 +1201,12 @@ export async function executeTool(name: string, rawArgs: Record<string, unknown>
       case 'run_command':
         return await runCommandTool(args, ctx);
       case 'update_todo': {
-        const todos = normalizeTodos(args.items);
-        ctx.setTodos(todos);
-        return done(`Checklist aggiornata (${todos.length} voci).`);
+        const modeRaw = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : undefined;
+        const mode = modeRaw === 'merge' || modeRaw === 'replace' ? modeRaw : undefined;
+        const clear = args.clear === true;
+        const res = applyTodoUpdate(ctx.getTodos?.() ?? [], args.items, { mode, clear });
+        ctx.setTodos(res.todos);
+        return done(formatTodoUpdateMessage(res));
       }
       case 'git_status':
         return await gitStatusTool(ctx);

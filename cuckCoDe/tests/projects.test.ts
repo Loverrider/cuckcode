@@ -368,4 +368,45 @@ describe('ProjectsService & auto-saved chats', () => {
       env.dispose();
     }
   });
+
+  it('opening, switching away from, or renaming an old chat preserves updatedAt until a new message arrives', async () => {
+    const env = createEnv();
+    try {
+      const projA = path.join(env.base, 'projA');
+      fs.mkdirSync(projA);
+      await env.projects.add(projA);
+      await env.agent.submit('vecchia chat');
+      const oldId = env.projects.getActiveChat()!.chatId;
+
+      // Backdate the saved chat to 2 hours ago
+      const oldFile = await env.chats.load(projA, oldId);
+      expect(oldFile).not.toBeNull();
+      const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+      await env.chats.save({ ...oldFile!, updatedAt: twoHoursAgo });
+
+      // Start a newer chat, then open the old chat, rename it, and switch away again
+      await env.projects.newChat(projA);
+      await env.agent.submit('chat recente');
+      const newId = env.projects.getActiveChat()!.chatId;
+
+      await env.projects.openChat(projA, oldId);
+      await env.projects.renameChat(projA, oldId, 'Vecchia chat rinominata');
+      await env.projects.openChat(projA, newId);
+
+      const listBeforeMsg = await env.projects.listChats(projA);
+      const oldSummary = listBeforeMsg.find((c) => c.id === oldId)!;
+      expect(oldSummary.updatedAt).toBe(twoHoursAgo);
+      expect(listBeforeMsg[0].id).toBe(newId);
+
+      // Sending a new message in the old chat DOES bump updatedAt
+      await env.projects.openChat(projA, oldId);
+      await env.agent.submit('nuovo messaggio reale');
+      const listAfterMsg = await env.projects.listChats(projA);
+      const updatedOld = listAfterMsg.find((c) => c.id === oldId)!;
+      expect(updatedOld.updatedAt).toBeGreaterThan(twoHoursAgo);
+      expect(listAfterMsg[0].id).toBe(oldId);
+    } finally {
+      env.dispose();
+    }
+  });
 });

@@ -148,6 +148,10 @@ export class SessionWorkingMemory {
     this.editedFiles.set(clean, { added: prev.added + added, deleted: prev.deleted + deleted });
   }
 
+  hasEditedFiles(): boolean {
+    return this.editedFiles.size > 0;
+  }
+
   recordCommandFailure(command: string, output: string): void {
     const cmd = clip(normCmd(command), 120);
     const err = firstErrorLine(output);

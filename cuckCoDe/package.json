@@ -52,7 +52,7 @@
     },
     "portable": {
       "artifactName": "cuckCoDe.exe",
-      "requestExecutionLevel": "asInvoker"
+      "requestExecutionLevel": "user"
     }
   },
   "devDependencies": {
