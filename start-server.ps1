@@ -1,10 +1,37 @@
-﻿param(
+﻿<#
+.SYNOPSIS
+  Avvia llama-server con Qwen4-35B-A3B (GSQ-RCO IQ2_S + Engram) per cuckCoDe.
+
+.PARAMETER CtxSize
+  Contesto (token). Default 65536; con -HighPrecisionKv il default diventa 32768 (se non indicato esplicitamente).
+
+.PARAMETER ReasoningBudget
+  Budget CLI del <think>. Default -1 = delegato per-request: cuckCoDe invia 8192 token sui passi critici (deep) e
+  4096 sui passi meccanici (lean). Un valore >= 0 sostituisce il budget di OGNI richiesta (0 = niente thinking).
+
+.PARAMETER ReasoningBudgetMessage
+  Messaggio iniettato prima della chiusura del <think> quando il budget si esaurisce.
+
+.PARAMETER HighPrecisionKv
+  KV cache f16 (-ctk f16 -ctv f16) per la massima fedeltà dell'attenzione su codice complesso; usa piu' VRAM,
+  quindi il contesto di default scende a 32768. Senza lo switch: KV q8_0 e contesto 65536 (stabile su RTX 3060 12GB).
+
+.PARAMETER NoMtp
+  Disattiva lo speculative decoding MTP.
+
+.EXAMPLE
+  .\start-server.ps1
+  .\start-server.ps1 -HighPrecisionKv
+  .\start-server.ps1 -HighPrecisionKv -CtxSize 40960
+#>
+param(
   [int]$Port = 8080,
   [int]$CtxSize = 65536,
   [int]$Threads = 8,
   [int]$NCpuMoe = -1,
-  [int]$ReasoningBudget = 12288,
+  [int]$ReasoningBudget = -1,
   [string]$ReasoningBudgetMessage = "I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.",
+  [switch]$HighPrecisionKv,
   [switch]$NoMtp
 )
 
@@ -25,14 +52,23 @@ if (-not (Test-Path $PlePath)) {
   Write-Error "File Engram PLE non trovato in: $PlePath"
 }
 
+# KV cache: q8_0 (default, stabile in 12 GB) oppure f16 (-HighPrecisionKv, contesto di default ridotto a 32768).
+$KvType = "q8_0"
+if ($HighPrecisionKv) {
+  $KvType = "f16"
+  if (-not $PSBoundParameters.ContainsKey('CtxSize')) { $CtxSize = 32768 }
+}
+
 Write-Host "==============================================================" -ForegroundColor Cyan
 Write-Host "  QWEN4-35B-A3B Abliterated (GSQ-RCO IQ2_S) · RTX 3060 12GB" -ForegroundColor Cyan
 Write-Host "==============================================================" -ForegroundColor Cyan
 Write-Host "  Modello:  $ModelPath"
 Write-Host "  Engram:   $PlePath (NVMe mmap + lazy-mode on)"
 Write-Host "  API/UI:   http://127.0.0.1:$Port"
-$BudgetLabel = if ($ReasoningBudget -gt 0) { "$ReasoningBudget tok" } elseif ($ReasoningBudget -eq 0) { "0 (off)" } else { "unrestricted" }
-Write-Host "  Context:  $CtxSize | Threads: $Threads | MTP: $(-not $NoMtp) | Think budget: $BudgetLabel"
+$BudgetLabel = if ($ReasoningBudget -gt 0) { "$ReasoningBudget tok (CLI, sostituisce il per-request)" } elseif ($ReasoningBudget -eq 0) { "0 (off)" } else { "per-request (cuckCoDe: deep 8192 / lean 4096)" }
+Write-Host "  Context:  $CtxSize | KV: $KvType | Threads: $Threads | MTP: $(-not $NoMtp)"
+Write-Host "  Think budget: $BudgetLabel"
+Write-Host "  Opzioni:  -HighPrecisionKv (KV f16, ctx 32768) | -ReasoningBudget N | -NoMtp | Get-Help .\start-server.ps1 -Detailed"
 Write-Host "==============================================================" -ForegroundColor Cyan
 
 $argsList = @(
@@ -44,8 +80,8 @@ $argsList = @(
   "--load-mode", "mmap",
   "--lazy-mode", "on",
   "-fa", "on",
-  "-ctk", "q8_0",
-  "-ctv", "q8_0",
+  "-ctk", $KvType,
+  "-ctv", $KvType,
   "-c", "$CtxSize",
   "-np", "1",
   "-t", "$Threads",
@@ -55,7 +91,8 @@ $argsList = @(
   "--reasoning-budget", "$ReasoningBudget"
 )
 
-if ($ReasoningBudget -gt 0 -and -not [string]::IsNullOrWhiteSpace($ReasoningBudgetMessage)) {
+# Il messaggio serve anche con budget per-request (-1): llama-server lo inietta quando scade il budget della richiesta.
+if ($ReasoningBudget -ne 0 -and -not [string]::IsNullOrWhiteSpace($ReasoningBudgetMessage)) {
   $argsList += @("--reasoning-budget-message", $ReasoningBudgetMessage)
 }
 

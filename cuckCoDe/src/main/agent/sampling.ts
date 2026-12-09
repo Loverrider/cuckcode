@@ -1,17 +1,15 @@
 // Sampling presets for Qwen4 (pure).
 
+/**
+ * Logit-penalty-free sampling preset. `presence_penalty`, `repeat_penalty`, `frequency_penalty` and DRY are
+ * deliberately NOT representable here: on the IQ2_S quant every logit penalty measurably corrupts long identifiers,
+ * Windows paths and C macros (e.g. `OID_802_3_PERMANENT_ADDRESS` -> `OID_802_ _3_PERMANENT_ADDRE SS`).
+ */
 export interface SamplingPreset {
   temperature: number;
   top_p: number;
   top_k: number;
   min_p?: number;
-  presence_penalty?: number;
-  repeat_penalty?: number;
-  /** DRY (Don't Repeat Yourself) sampling: breaks repetitive reasoning loops without penalizing short code tokens. */
-  dry_multiplier?: number;
-  dry_base?: number;
-  dry_allowed_length?: number;
-  dry_penalty_last_n?: number;
 }
 
 export interface SamplingParams extends SamplingPreset {
@@ -23,35 +21,29 @@ export interface SamplingParams extends SamplingPreset {
 }
 
 export const DEFAULT_NCTX = 16384;
-export const DEFAULT_REASONING_BUDGET = 12288;
+/** Soft `<think>` budget of critical (deep) steps: turn start, debug/plan/boost, /goal audit, after errors/reads/truncations. */
+export const DEEP_REASONING_BUDGET = 8192;
+/** Soft `<think>` budget of mechanical (lean) thinking steps: after a successful run_command / update_todo / write_file. */
+export const LEAN_REASONING_BUDGET = 4096;
+/** Budget used when the caller does not choose one (e.g. the explorer's final report). */
+export const DEFAULT_REASONING_BUDGET = DEEP_REASONING_BUDGET;
 export const DEFAULT_REASONING_BUDGET_MESSAGE =
   'I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.';
 
 const ANSWER_HEADROOM_TOKENS = 1024;
 
 /**
- * Thinking keeps Qwen's recommended preset plus DRY sampling (`dry_allowed_length: 4`, `dry_penalty_last_n: 4096`):
- * DRY penalizes repeated 5+ token sequences across long reasoning traces to stop circular loops without disturbing
- * short identifiers or syntax. Non-thinking (mechanical) steps write tool calls and code with a heavily quantized
- * model (IQ2_S): lower temperature + min_p cut rare-token noise, and there is NO presence_penalty, repeat_penalty,
- * or DRY — code legitimately repeats brackets, boilerplate, and identifiers.
+ * Thinking (design/reasoning) keeps Qwen's recommended preset. Non-thinking (mechanical) steps write tool calls, code
+ * and JSON with a heavily quantized model (IQ2_S): a low temperature + min_p cut rare-token noise on identifiers,
+ * braces and JSON keys. NEITHER preset applies any logit penalty (no presence/repeat/frequency penalty, no DRY):
+ * code legitimately repeats brackets, boilerplate, paths and long macro names. Runaway reasoning is handled by the
+ * native soft reasoning budget and by `StreamLoopGuard`, never by penalizing logits.
  *
- * No artificial per-step max_tokens cap is imposed here: generation can use the full free context window (`nCtx`),
- * while llama-server's native soft reasoning budget and `StreamLoopGuard` prevent runaway reasoning loops.
+ * No artificial per-step max_tokens cap is imposed here: generation can use the full free context window (`nCtx`).
  */
 export function getSampling(thinking: boolean): SamplingPreset {
-  if (thinking) {
-    return {
-      temperature: 0.6,
-      top_p: 0.95,
-      top_k: 20,
-      dry_multiplier: 0.8,
-      dry_base: 1.75,
-      dry_allowed_length: 4,
-      dry_penalty_last_n: 4096,
-    };
-  }
-  return { temperature: 0.45, top_p: 0.85, top_k: 20, min_p: 0.05 };
+  if (thinking) return { temperature: 0.6, top_p: 0.95, top_k: 20 };
+  return { temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 };
 }
 
 /**

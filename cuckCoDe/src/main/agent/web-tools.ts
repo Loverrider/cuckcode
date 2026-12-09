@@ -51,6 +51,8 @@ export interface WebToolDeps {
   /** Deterministic offline mode for unit tests / E2E (defaults to process.env.CUCK_WEB_MOCK === '1'). */
   mock?: boolean;
   signal?: AbortSignal;
+  /** Short in-memory web_search cache. Default: on with the real network fetch, off with an injected fetchImpl or mock. */
+  cache?: boolean;
 }
 
 const SEARCH_UA = 'cuckCoDe/1.0 (+https://localhost)';
@@ -225,6 +227,204 @@ export function stripHtml(html: string): string {
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+// ---------------------------------------------------------------- HTML -> structured Markdown (docs, specs, code)
+const PH = '\u0000';
+const PH_RE = /\u0000B(\d+)\u0000/g;
+const NOISE_CLASS_TOKENS = new Set([
+  'breadcrumb', 'breadcrumbs', 'sidebar', 'side-bar', 'sidenav', 'side-nav', 'toc', 'table-of-contents', 'navbar', 'nav-bar',
+  'site-nav', 'site-header', 'site-footer', 'cookie-banner', 'cookie-consent', 'skip-link', 'skip-to-content', 'feedback',
+  'page-actions', 'article-actions', 'share', 'social', 'ads', 'advert', 'advertisement',
+]);
+const NOISE_ROLES = new Set(['navigation', 'banner', 'contentinfo', 'complementary', 'search']);
+
+/** Index right after the element that opens at `start` (balanced on the same tag name), or -1 when unclosed. */
+function balancedEnd(html: string, tag: string, start: number): number {
+  const re = new RegExp(`<(\\/?)${tag}\\b[^>]*?(\\/?)>`, 'gi');
+  re.lastIndex = start;
+  let depth = 0;
+  for (let m = re.exec(html); m; m = re.exec(html)) {
+    if (m[1]) {
+      depth--;
+      if (depth <= 0) return re.lastIndex;
+    } else if (!m[2]) {
+      depth++;
+    } else if (depth === 0) {
+      return re.lastIndex;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Replaces whole balanced elements whose opening tag matches `openSource` (group 1 = tag name, group 2 = attributes).
+ * `filter` is checked on the opening tag first, so the (linear) balance scan only runs for elements of interest.
+ */
+function replaceElements(
+  html: string,
+  openSource: string,
+  replacer: (full: string, tag: string, attrs: string) => string | null,
+  filter?: (tag: string, attrs: string) => boolean,
+): string {
+  const re = new RegExp(openSource, 'gi');
+  let out = '';
+  let pos = 0;
+  for (let m = re.exec(html); m; m = re.exec(html)) {
+    if (filter && !filter(m[1].toLowerCase(), m[2] ?? '')) continue;
+    const end = balancedEnd(html, m[1].toLowerCase(), m.index);
+    if (end < 0) continue;
+    const rep = replacer(html.slice(m.index, end), m[1].toLowerCase(), m[2] ?? '');
+    if (rep === null) continue; // keep the element and keep scanning inside it
+    out += html.slice(pos, m.index) + rep;
+    pos = end;
+    re.lastIndex = end;
+  }
+  return out + html.slice(pos);
+}
+
+function innerOf(full: string): string {
+  return full.replace(/^<[^>]*>/, '').replace(/<\/[a-z][\w:-]*>\s*$/i, '');
+}
+
+function visibleTextLength(html: string): number {
+  return html.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().length;
+}
+
+function attrValue(attrs: string, name: string): string {
+  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(attrs);
+  return (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+}
+
+function isNoiseContainer(attrs: string): boolean {
+  if (NOISE_ROLES.has(attrValue(attrs, 'role').toLowerCase())) return true;
+  const tokens = `${attrValue(attrs, 'class')} ${attrValue(attrs, 'id')}`.toLowerCase().split(/\s+/);
+  return tokens.some((t) => NOISE_CLASS_TOKENS.has(t));
+}
+
+/** Picks <main> (or role=main), else the largest <article>, when it holds a substantial part of the page. */
+function selectContentRegion(html: string): string {
+  const body = /<body\b[^>]*>([\s\S]*)<\/body>/i.exec(html)?.[1] ?? html;
+  const bodyLen = visibleTextLength(body);
+  const substantial = (region: string): boolean => {
+    const len = visibleTextLength(region);
+    return len >= 400 || (bodyLen > 0 && len >= bodyLen * 0.3);
+  };
+  const candidates: string[] = [];
+  replaceElements(body, '<(main)\\b([^>]*)>', (full) => {
+    candidates.push(full);
+    return full;
+  });
+  replaceElements(body, '<([a-z][\\w-]*)\\b([^>]*\\brole\\s*=\\s*["\']main["\'][^>]*)>', (full) => {
+    candidates.push(full);
+    return full;
+  });
+  const articles: string[] = [];
+  replaceElements(body, '<(article)\\b([^>]*)>', (full) => {
+    articles.push(full);
+    return full;
+  });
+  articles.sort((a, b) => visibleTextLength(b) - visibleTextLength(a));
+  candidates.push(...articles.slice(0, 1));
+  return candidates.find(substantial) ?? body;
+}
+
+function inlineMarkdown(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, c: string) => `\`${c.replace(/<[^>]+>/g, '')}\``)
+    .replace(/<[^>]+>/g, '');
+}
+
+function tableToMarkdown(tableHtml: string): string {
+  const rows: string[][] = [];
+  const rowRe = /<tr\b[^>]*>([\s\S]*?)(?=<tr\b|<\/table>|$)/gi;
+  for (let rm = rowRe.exec(tableHtml); rm; rm = rowRe.exec(tableHtml)) {
+    const cells: string[] = [];
+    const cellRe = /<(t[hd])\b([^>]*)>([\s\S]*?)(?=<t[hd]\b|<\/tr>|$)/gi;
+    for (let cm = cellRe.exec(rm[1]); cm; cm = cellRe.exec(rm[1])) {
+      const text = decodeEntities(inlineMarkdown(cm[3].replace(/<\/t[hd]>\s*$/i, '')))
+        .replace(/\s+/g, ' ')
+        .replace(/\|/g, '\\|')
+        .trim();
+      cells.push(text);
+      const span = Math.min(20, Math.max(1, Number.parseInt(attrValue(cm[2], 'colspan'), 10) || 1));
+      for (let i = 1; i < span; i++) cells.push('');
+    }
+    if (cells.length > 0) rows.push(cells);
+  }
+  const width = Math.max(0, ...rows.map((r) => r.length));
+  if (width === 0) return '';
+  if (width === 1) return rows.map((r) => r[0]).filter(Boolean).join('\n');
+  const line = (r: string[]) => `| ${Array.from({ length: width }, (_, i) => r[i] ?? '').join(' | ')} |`;
+  return [line(rows[0]), `| ${Array.from({ length: width }, () => '---').join(' | ')} |`, ...rows.slice(1).map(line)].join('\n');
+}
+
+/**
+ * Converts an HTML page to compact structured Markdown for coding/spec work: keeps only <main>/<article> when
+ * substantial, drops nav/header/footer/aside/scripts/styles and breadcrumb/sidebar containers, turns <pre><code> into
+ * fenced code blocks (indentation and newlines intact), <table> into Markdown tables and <h1>–<h6> into #–######.
+ */
+export function htmlToMarkdown(html: string): string {
+  const title = decodeEntities(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(String(html ?? ''))?.[1] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let doc = String(html ?? '')
+    .replace(/\u0000/g, '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|template|iframe|button|select|dialog)\b[\s\S]*?<\/\1>/gi, ' ');
+  doc = selectContentRegion(doc);
+  doc = replaceElements(doc, '<(nav|aside|footer|form)\\b([^>]*)>', () => '\n');
+  // A <header> inside the article often carries the page H1: keep the heading, drop the rest.
+  doc = replaceElements(doc, '<(header)\\b([^>]*)>', (full) => `\n${/<h1\b[\s\S]*?<\/h1>/i.exec(full)?.[0] ?? ''}\n`);
+  doc = replaceElements(doc, '<(div|section|ul|ol|span|p)\\b([^>]*)>', () => '\n', (_tag, attrs) => isNoiseContainer(attrs));
+
+  const blocks: string[] = [];
+  const stash = (md: string): string => {
+    blocks.push(md);
+    return `${PH}B${blocks.length - 1}${PH}`;
+  };
+  doc = replaceElements(doc, '<(table)\\b([^>]*)>', (full) => {
+    const md = tableToMarkdown(full);
+    return md ? stash(`\n\n${md}\n\n`) : '\n';
+  });
+  doc = replaceElements(doc, '<(pre)\\b([^>]*)>', (full, _tag, attrs) => {
+    const inner = innerOf(full);
+    const codeAttrs = /<code\b([^>]*)>/i.exec(inner)?.[1] ?? '';
+    const lang = /\b(?:lang(?:uage)?-|highlight-source-)([\w+#.-]+)/i.exec(`${attrs} ${codeAttrs}`)?.[1]?.toLowerCase() ?? '';
+    const code = decodeEntities(inner.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+      .replace(/\r\n?/g, '\n')
+      .replace(/^\n+/, '')
+      .replace(/\s+$/, '');
+    if (!code) return '\n';
+    const fence = code.includes('```') ? '~~~~' : '```';
+    return stash(`\n\n${fence}${lang}\n${code}\n${fence}\n\n`);
+  });
+
+  let text = doc
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n: string, inner: string) => {
+      const t = inlineMarkdown(inner).replace(/\s+/g, ' ').trim();
+      return t ? `\n\n${'#'.repeat(Number(n))} ${t}\n\n` : '\n';
+    })
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, c: string) => `\`${c.replace(/<[^>]+>/g, '')}\``)
+    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<hr\b[^>]*>/gi, '\n\n---\n\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?(?:p|div|section|article|main|blockquote|ul|ol|dl|dt|dd|figure|figcaption|details|summary)\b[^>]*>/gi, '\n')
+    .replace(/<\/li>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  text = decodeEntities(text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/^- *\n/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/(?:^|\n)---(?:\n+---)+(?=\n|$)/g, '\n---')
+    .replace(PH_RE, (_, i: string) => blocks[Number(i)] ?? '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (title && !/^# /m.test(text)) text = `# ${title}\n\n${text}`;
+  return text;
 }
 
 function cleanInline(raw: string): string {
@@ -821,6 +1021,63 @@ async function fetchStackOverflow(
   }
 }
 
+// ---------------------------------------------------------------- technical query detection
+const TECHNICAL_QUERY_RES: readonly RegExp[] = [
+  /\b[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+\b/, // CamelCase APIs: GetSystemFirmwareTable, NdisMIndicateStatusEx
+  /\b[a-z]+[A-Z][A-Za-z0-9]*\b/, // lowerCamel: addEventListener, getElementById
+  /\b[A-Z][A-Z0-9]*_[A-Z0-9_]{2,}\b/, // macros: OID_802_3_*, IOCTL_*, STATUS_*, NDIS_*
+  /\b[\w-]+\.(?:h|hpp|hh|c|cc|cpp|cxx|cs|ts|tsx|js|mjs|py|rs|go|inf|sys|dll|lib|ps1)\b/i, // header/source files
+  /\b0x[0-9a-f]{2,}\b/i, // hex constants
+  /\b(?:WDK|DDK|KMDF|UMDF|WDF|NDIS|Win32|WinAPI|SMBIOS|ACPI|UEFI|EFI|POSIX|RFC|IOCTL|NTSTATUS|HRESULT|MSDN|DirectX|Vulkan|CUDA|syscall|ioctl|struct|typedef|errno|kernel32|ntdll)\b/i,
+];
+const STACKOVERFLOW_HINT_RE =
+  /\b(?:error|errore|exception|warning|compile|compiler|linker|LNK\d{4}|C\d{4}|TS\d{4}|CS\d{4}|undefined reference|segfault|segmentation fault|crash|how to|example|esempio|python|typescript|javascript|node(?:\.js)?|npm|rust|golang|powershell|electron|react)\b|c\+\+|c#/i;
+
+/** true for API/macro/header/spec queries that deserve authoritative technical backends in parallel with DuckDuckGo. */
+export function isTechnicalQuery(query: string): boolean {
+  const q = String(query ?? '');
+  return TECHNICAL_QUERY_RES.some((re) => re.test(q));
+}
+
+/** StackOverflow is added to the parallel technical search only for error / language / how-to style queries. */
+export function wantsStackOverflow(query: string): boolean {
+  return STACKOVERFLOW_HINT_RE.test(String(query ?? ''));
+}
+
+// ---------------------------------------------------------------- web_search LRU cache
+export const SEARCH_CACHE_TTL_MS = 5 * 60_000;
+export const SEARCH_CACHE_MAX_ENTRIES = 64;
+const searchCache = new Map<string, { at: number; value: WebSearchResult }>();
+
+/** Test hook / manual reset of the in-memory web_search cache. */
+export function clearWebSearchCache(): void {
+  searchCache.clear();
+}
+
+/** Current number of cached web_search entries (diagnostics / tests). */
+export function webSearchCacheSize(): number {
+  return searchCache.size;
+}
+
+function searchCacheGet(key: string): WebSearchResult | null {
+  const hit = searchCache.get(key);
+  if (!hit) return null;
+  searchCache.delete(key);
+  if (Date.now() - hit.at > SEARCH_CACHE_TTL_MS) return null;
+  searchCache.set(key, hit); // refresh LRU position
+  return hit.value;
+}
+
+function searchCacheSet(key: string, value: WebSearchResult): void {
+  searchCache.delete(key);
+  searchCache.set(key, { at: Date.now(), value });
+  while (searchCache.size > SEARCH_CACHE_MAX_ENTRIES) {
+    const oldest = searchCache.keys().next().value;
+    if (oldest === undefined) break;
+    searchCache.delete(oldest);
+  }
+}
+
 // ---------------------------------------------------------------- web_search
 export interface WebSearchOptions {
   source?: string;
@@ -862,6 +1119,18 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
     };
   }
 
+  const useCache = deps.cache ?? !deps.fetchImpl;
+  const cacheKey = `${source}\u0001${limit}\u0001${q.toLowerCase().replace(/\s+/g, ' ')}`;
+  if (useCache) {
+    const cached = searchCacheGet(cacheKey);
+    if (cached) return cached;
+  }
+  const result = await runWebSearchUncached(q, source, limit, deps);
+  if (useCache && result.ok && result.results.length > 0) searchCacheSet(cacheKey, result);
+  return result;
+}
+
+async function runWebSearchUncached(q: string, source: WebSearchSource, limit: number, deps: WebToolDeps): Promise<WebSearchResult> {
   const doFetch = deps.fetchImpl ?? fetch;
   const enc = encodeURIComponent(q);
   const tightened = tightenSearchQuery(q);
@@ -937,34 +1206,50 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
     }
 
     // source === 'web':
-    // 1) Primary: DuckDuckGo HTML (Bing RSS is excluded because Microsoft serves poisoned decoy items with HTTP 200)
-    // 2) Auto-tighten long keyword-stuffed queries if initial search yields 0 or <2 relevant hits
-    // 3) Structured public API fallback (Microsoft Learn, StackOverflow, Wikipedia EN/IT) if DDG is blocked/empty
+    // 1) Primary: DuckDuckGo HTML (Bing RSS is excluded because Microsoft serves poisoned decoy items with HTTP 200).
+    //    Technical queries (CamelCase APIs, OID_/IOCTL_ macros, .h/.c files, WDK/SMBIOS/POSIX/RFC...) also query
+    //    Microsoft Learn (+ StackOverflow for error/language queries) IN PARALLEL; everything is merged, deduplicated by
+    //    canonical URL and ranked by relevance + domain authority.
+    // 2) Auto-tighten long keyword-stuffed queries if the first round yields <2 relevant hits.
+    // 3) Structured public API fallback (Microsoft Learn, StackOverflow, Wikipedia EN/IT) if everything is still empty.
     // Every stage passes through ad-filtering + strict query-relevance scoring so irrelevant noise is never returned.
     const rawPoolLimit = Math.max(limit * 2, 12);
     const candidates: WebSearchResultItem[] = [];
+    const technical = isTechnicalQuery(q);
+    const withStackOverflow = technical && wantsStackOverflow(q);
+    const issued = new Set<string>();
+    const once = (key: string, run: () => Promise<WebSearchResultItem[]>): Promise<WebSearchResultItem[]> => {
+      if (issued.has(key)) return Promise.resolve([]);
+      issued.add(key);
+      return run();
+    };
+    const gather = async (jobs: Array<Promise<WebSearchResultItem[]>>): Promise<void> => {
+      for (const s of await Promise.allSettled(jobs)) {
+        if (s.status === 'fulfilled' && s.value.length > 0) candidates.push(...s.value);
+      }
+    };
+    const round = (query: string): Array<Promise<WebSearchResultItem[]>> => [
+      once(`ddg:${query}`, () => fetchDuckDuckGoHtml(query, rawPoolLimit, doFetch, deps.signal)),
+      ...(technical ? [once(`learn:${query}`, () => fetchMsLearn(query, limit, doFetch, headers, deps.signal))] : []),
+      ...(withStackOverflow ? [once(`so:${query}`, () => fetchStackOverflow(query, limit, doFetch, headers, deps.signal))] : []),
+    ];
 
-    const ddgPrimary = await fetchDuckDuckGoHtml(q, rawPoolLimit, doFetch, deps.signal);
-    candidates.push(...ddgPrimary);
+    await gather(round(q));
     let items = filterAndRankResults(candidates, q, limit);
 
     if (items.length < Math.min(2, limit) && tightened && tightened !== q) {
-      const ddgTight = await fetchDuckDuckGoHtml(tightened, rawPoolLimit, doFetch, deps.signal);
-      candidates.push(...ddgTight);
+      await gather(round(tightened));
       items = filterAndRankResults(candidates, q, limit);
     }
 
     if (items.length === 0) {
       const fallbackQ = tightened || q;
-      const settled = await Promise.allSettled([
-        fetchMsLearn(fallbackQ, limit, doFetch, headers, deps.signal),
-        fetchStackOverflow(fallbackQ, limit, doFetch, headers, deps.signal),
-        fetchWikipedia('en', fallbackQ, limit, doFetch, headers, deps.signal),
-        fetchWikipedia('it', fallbackQ, limit, doFetch, headers, deps.signal),
+      await gather([
+        once(`learn:${fallbackQ}`, () => fetchMsLearn(fallbackQ, limit, doFetch, headers, deps.signal)),
+        once(`so:${fallbackQ}`, () => fetchStackOverflow(fallbackQ, limit, doFetch, headers, deps.signal)),
+        once(`wiki-en:${fallbackQ}`, () => fetchWikipedia('en', fallbackQ, limit, doFetch, headers, deps.signal)),
+        once(`wiki-it:${fallbackQ}`, () => fetchWikipedia('it', fallbackQ, limit, doFetch, headers, deps.signal)),
       ]);
-      for (const s of settled) {
-        if (s.status === 'fulfilled' && s.value.length > 0) candidates.push(...s.value);
-      }
       items = filterAndRankResults(candidates, q, limit);
     }
 
@@ -986,6 +1271,24 @@ const BINARY_CONTENT_TYPE_RE =
 
 export interface WebFetchOptions {
   maxChars?: number;
+}
+
+/**
+ * `https://github.com/<owner>/<repo>/blob/<ref>/<path>` -> `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`
+ * so the model reads the pure source/header instead of ~250 KB of GitHub's React HTML. null for any other URL.
+ */
+export function githubBlobToRaw(rawUrl: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (!/^(?:www\.)?github\.com$/i.test(u.hostname)) return null;
+  const m = /^\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(u.pathname);
+  if (!m || !m[3] || m[3].endsWith('/')) return null;
+  return `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}`;
 }
 
 export async function runWebFetch(rawUrl: string, opts: WebFetchOptions = {}, deps: WebToolDeps = {}): Promise<WebFetchResult> {
@@ -1010,35 +1313,57 @@ export async function runWebFetch(rawUrl: string, opts: WebFetchOptions = {}, de
     }
 
     const doFetch = deps.fetchImpl ?? fetch;
-    let res: Response | null = null;
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      res = await doFetch(currentUrl, {
-        headers: {
-          'User-Agent': FETCH_UA,
-          Accept: 'text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5',
-        },
-        redirect: 'manual',
-        signal: buildSignal(deps.signal, FETCH_TIMEOUT_MS),
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get('location');
-        if (!loc) break;
-        if (hop === MAX_REDIRECTS) {
-          return {
-            ok: false,
-            url: rawUrl,
-            finalUrl: currentUrl,
-            status: res.status,
-            contentType: '',
-            text: `Errore web_fetch: troppi redirect (max ${MAX_REDIRECTS}).`,
-            truncated: false,
-          };
+    /** Manual redirect loop: every hop is re-validated against SSRF. */
+    const follow = async (startUrl: string): Promise<{ res: Response | null; finalUrl: string; tooManyRedirects: boolean }> => {
+      let url = startUrl;
+      let response: Response | null = null;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        response = await doFetch(url, {
+          headers: {
+            'User-Agent': FETCH_UA,
+            Accept: 'text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5',
+          },
+          redirect: 'manual',
+          signal: buildSignal(deps.signal, FETCH_TIMEOUT_MS),
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const loc = response.headers.get('location');
+          if (!loc) break;
+          if (hop === MAX_REDIRECTS) return { res: response, finalUrl: url, tooManyRedirects: true };
+          url = await validatePublicUrl(new URL(loc, url).toString(), lookupImpl);
+          continue;
         }
-        const resolved = new URL(loc, currentUrl).toString();
-        currentUrl = await validatePublicUrl(resolved, lookupImpl);
-        continue;
+        break;
       }
-      break;
+      return { res: response, finalUrl: url, tooManyRedirects: false };
+    };
+
+    let fetched: { res: Response | null; finalUrl: string; tooManyRedirects: boolean } | null = null;
+    const rawCandidate = githubBlobToRaw(currentUrl);
+    if (rawCandidate) {
+      // GitHub blob page -> raw file (still SSRF-checked); fall back to the original URL if the raw file is missing.
+      try {
+        const attempt = await follow(await validatePublicUrl(rawCandidate, lookupImpl));
+        if (attempt.res?.ok && !attempt.tooManyRedirects) fetched = attempt;
+        else await attempt.res?.body?.cancel().catch(() => undefined);
+      } catch (err) {
+        if (deps.signal?.aborted) throw err;
+      }
+    }
+    if (!fetched) fetched = await follow(currentUrl);
+    const res = fetched.res;
+    currentUrl = fetched.finalUrl;
+    if (fetched.tooManyRedirects) {
+      await res?.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        url: rawUrl,
+        finalUrl: currentUrl,
+        status: res?.status ?? null,
+        contentType: '',
+        text: `Errore web_fetch: troppi redirect (max ${MAX_REDIRECTS}).`,
+        truncated: false,
+      };
     }
 
     if (!res || !res.ok) {
@@ -1070,7 +1395,7 @@ export async function runWebFetch(rawUrl: string, opts: WebFetchOptions = {}, de
 
     const { text: raw, truncatedBytes } = await readBoundedText(res, MAX_RAW_BYTES);
     const isPlain = ct.includes('json') || ct.includes('text/plain') || ct.includes('text/markdown');
-    const clean = isPlain ? raw.trim() : stripHtml(raw);
+    const clean = isPlain ? raw.trim() : htmlToMarkdown(raw);
     const truncated = truncatedBytes || clean.length > maxChars;
     const trimmed = clean.slice(0, maxChars);
     const suffix = truncated ? '\n...[troncato]' : '';

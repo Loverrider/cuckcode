@@ -20,6 +20,8 @@ export interface Settings {
   goalMaxCycles: number;
   goalUseWorktree: boolean;
   goalAutoApprove: boolean;
+  /** Run the isolated read-only Fresh-Eyes Auditor before /goal accepts GOAL_COMPLETE (default true). */
+  goalFreshEyesAudit: boolean;
   /** 0.5–0.9 fraction of n_ctx that triggers auto-compaction. */
   compactThreshold: number;
   commandTimeoutSec: number;

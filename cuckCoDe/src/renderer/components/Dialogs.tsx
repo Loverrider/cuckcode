@@ -345,6 +345,10 @@ function SettingsSheet({ onClose }: { onClose: () => void }) {
           <input type="checkbox" checked={settings.goalUseWorktree} onChange={(e) => void patch({ goalUseWorktree: e.target.checked })} />
           <span>Esegui /goal in un worktree dedicato</span>
         </label>
+        <label className="check-row">
+          <input type="checkbox" checked={settings.goalFreshEyesAudit} onChange={(e) => void patch({ goalFreshEyesAudit: e.target.checked })} />
+          <span>Fresh-Eyes Audit: revisore isolato in sola lettura prima di chiudere /goal</span>
+        </label>
       </div>
     </Sheet>
   );

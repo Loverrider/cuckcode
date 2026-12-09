@@ -1,5 +1,6 @@
 // Adaptive thinking decision (per turn and per step) + inline <think> / <tool_call> stream splitting (pure).
 import type { Mode, ThinkSetting } from '../../shared/types';
+import { DEEP_REASONING_BUDGET, LEAN_REASONING_BUDGET } from './sampling';
 
 const COMPLEXITY_RE = /architettur|refactor|progett|perch[eé]|\brace\b|deadlock|ottimizz|algoritm|sicurezz|migrazion/i;
 export const LONG_MESSAGE_CHARS = 600;
@@ -53,6 +54,11 @@ export interface StepThinking {
   thinking: boolean;
   /** Optional explicit max_tokens cap; undefined lets the step use the full free context window (`nCtx`). */
   maxTokens?: number;
+  /**
+   * Soft `<think>` budget (tokens) for this step: DEEP_REASONING_BUDGET on critical steps, LEAN_REASONING_BUDGET on
+   * mechanical thinking steps; undefined when the step does not think.
+   */
+  reasoningBudget?: number;
   depth: StepDepth;
   reason: StepReason;
 }
@@ -69,16 +75,16 @@ function deepReason(input: ThinkInput, s: StepSignals): StepReason | null {
 
 /**
  * Phase-adaptive thinking for ONE generation step. `off` never thinks. Critical steps (turn start, debug/plan/boost,
- * /goal audit, right after an error, after reading code before editing, after a truncation) get deep thinking;
- * mechanical steps stay lean (`thinking: true` with `on`, `thinking: false` with `auto`).
- * No artificial per-step max_tokens cap is applied: generation can use the full free `nCtx` window while the
- * streaming loop guard aborts genuine repetitive loops.
+ * /goal audit, right after an error, after reading code before editing, after a truncation) get deep thinking with a
+ * soft budget of DEEP_REASONING_BUDGET tokens; mechanical steps stay lean (`thinking: true` + LEAN_REASONING_BUDGET
+ * with `on`, `thinking: false` with `auto`). No artificial per-step max_tokens cap is applied: generation can use the
+ * full free `nCtx` window while the soft budget and the streaming loop guard stop runaway reasoning.
  */
 export function decideStepThinking(input: ThinkInput, s: StepSignals): StepThinking {
   if (input.think === 'off') return { thinking: false, depth: 'lean', reason: 'off' };
   const reason = deepReason(input, s);
-  if (reason) return { thinking: true, depth: 'deep', reason };
-  if (input.think === 'on') return { thinking: true, depth: 'lean', reason: 'lean' };
+  if (reason) return { thinking: true, reasoningBudget: DEEP_REASONING_BUDGET, depth: 'deep', reason };
+  if (input.think === 'on') return { thinking: true, reasoningBudget: LEAN_REASONING_BUDGET, depth: 'lean', reason: 'lean' };
   return { thinking: false, depth: 'lean', reason: 'lean' };
 }
 

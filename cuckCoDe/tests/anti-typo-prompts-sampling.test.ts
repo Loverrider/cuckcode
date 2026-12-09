@@ -1,9 +1,9 @@
 // Upgrades 7-8: self-review on the real diff before closing + low-noise sampling on mechanical steps
-// + DRY anti-loop sampling and soft reasoning budget on thinking steps.
+// + soft per-phase reasoning budget on thinking steps, and ZERO logit penalties (no DRY / presence / repeat) anywhere.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { resetReasoningSupport, streamChat } from '../src/main/agent/llm-client';
 import { buildGoalAuditPrompt, buildSystemPrompt, buildVerificationGatePrompt, GOAL_COMPLETE, VERIFICATION_GATE_MARKER } from '../src/main/agent/prompts';
-import { DEFAULT_REASONING_BUDGET_MESSAGE } from '../src/main/agent/sampling';
+import { DEEP_REASONING_BUDGET, DEFAULT_REASONING_BUDGET_MESSAGE } from '../src/main/agent/sampling';
 import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
 import { startScriptedMock, type ScriptedMock } from './helpers/scripted-mock';
 
@@ -14,8 +14,12 @@ type WireSamplingReq = MockLlama['requests'][number] & {
   dry_allowed_length?: number;
   dry_penalty_last_n?: number;
   reasoning_budget_tokens?: number;
+  thinking_budget_tokens?: number;
   reasoning_budget_message?: string;
 };
+
+const BANNED_WIRE_KEY = /^(?:dry_|presence_penalty$|repeat_penalty$|frequency_penalty$|repeat_last_n$)/;
+const bannedKeys = (r: object): string[] => Object.keys(r).filter((k) => BANNED_WIRE_KEY.test(k));
 
 describe('self-review prompts', () => {
   it('the verification gate asks for a diff self-review and surgical edits, keeping the existing rules', () => {
@@ -65,17 +69,14 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     resetReasoningSupport();
   });
 
-  it('mechanical (non-thinking) steps stay clean; thinking steps add DRY + soft reasoning budget without presence/repeat penalties', async () => {
+  it('mechanical (non-thinking) steps use temp 0.3 + min_p; thinking steps add the deep soft budget; no logit penalty on any request', async () => {
     const h = createHarness(mock);
     harnesses.push(h);
     h.runner.setThink('auto');
     await h.runner.submit('[[cmd-fail-then-fix]] sistema la build');
     const [first, afterError] = mock.requests as WireSamplingReq[];
     expect(first.chat_template_kwargs?.enable_thinking).toBe(false);
-    expect(first).toMatchObject({ temperature: 0.45, top_p: 0.85, top_k: 20, min_p: 0.05 });
-    expect(first.presence_penalty).toBeUndefined();
-    expect(first.repeat_penalty).toBeUndefined();
-    expect(first.dry_multiplier).toBeUndefined();
+    expect(first).toMatchObject({ temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 });
     expect(first.reasoning_budget_tokens).toBeUndefined();
     expect(first.reasoning_budget_message).toBeUndefined();
 
@@ -84,17 +85,11 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
       temperature: 0.6,
       top_p: 0.95,
       top_k: 20,
-      dry_multiplier: 0.8,
-      dry_base: 1.75,
-      dry_allowed_length: 4,
-      dry_penalty_last_n: 4096,
+      reasoning_budget_tokens: DEEP_REASONING_BUDGET, // after a failure: deep step
       reasoning_budget_message: DEFAULT_REASONING_BUDGET_MESSAGE,
     });
-    expect(afterError.reasoning_budget_tokens).toBeGreaterThan(0);
-    expect(afterError.reasoning_budget_tokens).toBeLessThanOrEqual(12288);
     expect(afterError.min_p).toBeUndefined();
-    expect(afterError.presence_penalty).toBeUndefined();
-    expect(afterError.repeat_penalty).toBeUndefined();
+    for (const r of mock.requests) expect(bannedKeys(r)).toEqual([]);
   });
 
   it('retries once without reasoning_budget_* when a server rejects it and remembers that server', async () => {
@@ -110,10 +105,13 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     const r1 = await streamChat({ baseUrl: m.url, messages: msgs, thinking: true, nCtx: 65536, promptTokens: 200 });
     expect(r1.content).toBe('ok');
     expect(m.requests).toHaveLength(2);
+    const firstTry = m.requests[0] as WireSamplingReq;
+    expect(firstTry.thinking_budget_tokens).toBe(firstTry.reasoning_budget_tokens); // both spellings, same value
     const retry = m.requests[1] as WireSamplingReq;
     expect(retry.reasoning_budget_tokens).toBeUndefined();
+    expect(retry.thinking_budget_tokens).toBeUndefined();
     expect(retry.reasoning_budget_message).toBeUndefined();
-    expect(retry.dry_multiplier).toBe(0.8); // DRY kept intact
+    expect(retry.temperature).toBe(0.6); // the rest of the preset is kept intact
 
     const r2 = await streamChat({ baseUrl: m.url, messages: msgs, thinking: true, nCtx: 65536, promptTokens: 200 });
     expect(r2.content).toBe('ok');
@@ -121,28 +119,21 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     expect((m.requests[2] as WireSamplingReq).reasoning_budget_tokens).toBeUndefined();
   });
 
-  it('retries once without dry_* when a server rejects DRY sampling and remembers that server', async () => {
+  it('never puts DRY or presence/repeat penalties on the wire, thinking or not (no reject/retry round-trip needed)', async () => {
     const m = await startScriptedMock((req) => {
-      const r = req as WireSamplingReq;
-      if (r.dry_multiplier !== undefined) {
-        return { status: 422, errorBody: '{"error":"extra field dry_multiplier is not allowed"}' };
-      }
+      if (bannedKeys(req as object).length > 0) return { status: 422, errorBody: '{"error":"logit penalty field is not allowed"}' };
       return { text: 'ok' };
     });
     scripted.push(m);
     const msgs = [{ role: 'user' as const, content: 'ciao' }];
-    const r1 = await streamChat({ baseUrl: m.url, messages: msgs, thinking: true, nCtx: 65536, promptTokens: 200 });
-    expect(r1.content).toBe('ok');
-    expect(m.requests).toHaveLength(2);
-    const retry = m.requests[1] as WireSamplingReq;
-    expect(retry.dry_multiplier).toBeUndefined();
-    expect(retry.dry_base).toBeUndefined();
-    expect(retry.dry_allowed_length).toBeUndefined();
-    expect(retry.dry_penalty_last_n).toBeUndefined();
-    expect(retry.reasoning_budget_tokens).toBe(12288); // budget kept intact
-
-    await streamChat({ baseUrl: m.url, messages: msgs, thinking: true, nCtx: 65536, promptTokens: 200 });
-    expect(m.requests).toHaveLength(3);
-    expect((m.requests[2] as WireSamplingReq).dry_multiplier).toBeUndefined();
+    for (const thinking of [true, false]) {
+      const r = await streamChat({ baseUrl: m.url, messages: msgs, thinking, nCtx: 65536, promptTokens: 200 });
+      expect(r.content).toBe('ok');
+    }
+    expect(m.requests).toHaveLength(2); // one request each, never a retry
+    expect((m.requests[0] as WireSamplingReq).reasoning_budget_tokens).toBe(DEEP_REASONING_BUDGET);
+    expect((m.requests[0] as WireSamplingReq).thinking_budget_tokens).toBe(DEEP_REASONING_BUDGET);
+    expect((m.requests[1] as WireSamplingReq).reasoning_budget_tokens).toBeUndefined();
+    expect((m.requests[1] as WireSamplingReq).temperature).toBe(0.3);
   });
 });

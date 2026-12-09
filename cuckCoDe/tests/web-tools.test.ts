@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isReadTierTool } from '../src/main/agent/security';
 import { executeTool, getToolSchemas, isMutatingCall } from '../src/main/agent/tools';
 import {
@@ -7,7 +7,15 @@ import {
   MAX_RAW_BYTES,
   WEB_UNTRUSTED_END,
   WEB_UNTRUSTED_MARKER,
+  SEARCH_CACHE_MAX_ENTRIES,
+  SEARCH_CACHE_TTL_MS,
+  clearWebSearchCache,
   decodeEntities,
+  githubBlobToRaw,
+  htmlToMarkdown,
+  isTechnicalQuery,
+  wantsStackOverflow,
+  webSearchCacheSize,
   filterAndRankResults,
   isAdOrTrackingUrl,
   isPrivateIp,
@@ -554,5 +562,262 @@ describe('tools.ts & security.ts integration', () => {
     );
     expect(res.ok).toBe(false);
     expect(res.status).toBe('blocked');
+  });
+});
+
+// ---------------------------------------------------------------- Pillar 2: coding-grade web grounding
+describe('web_fetch: GitHub blob -> raw.githubusercontent.com (SSRF-checked, 404 fallback)', () => {
+  const blob = 'https://github.com/acme/drivers/blob/main/inc/ntddndis.h';
+  const raw = 'https://raw.githubusercontent.com/acme/drivers/main/inc/ntddndis.h';
+  const header = '#define OID_802_3_PERMANENT_ADDRESS 0x01010101\n#define OID_802_3_CURRENT_ADDRESS   0x01010102\n';
+
+  it('githubBlobToRaw rewrites only file blob URLs', () => {
+    expect(githubBlobToRaw(blob)).toBe(raw);
+    expect(githubBlobToRaw('https://www.github.com/a/b/blob/v1.2/src/x.c#L10-L20')).toBe('https://raw.githubusercontent.com/a/b/v1.2/src/x.c');
+    for (const u of ['https://github.com/a/b', 'https://github.com/a/b/tree/main/src', 'https://gist.github.com/a/b/blob/x', raw, 'https://example.com/a/b/blob/main/x.c', 'not a url']) {
+      expect(githubBlobToRaw(u)).toBeNull();
+    }
+  });
+
+  it('reads the pure header from raw.githubusercontent.com after validating its host too', async () => {
+    const looked: string[] = [];
+    const lookup = async (host: string): Promise<LookupRecord[]> => {
+      looked.push(host);
+      return [{ address: '185.199.108.133', family: 4 }];
+    };
+    const called: string[] = [];
+    const f: typeof fetch = async (input) => {
+      called.push(String(input));
+      if (String(input) === raw) return makeResponse(header, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      return makeResponse('<html><body><div id="react-app">250 KB of GitHub UI</div></body></html>');
+    };
+    const r = await runWebFetch(blob, {}, { fetchImpl: f, lookupImpl: lookup, mock: false });
+    expect(r.ok).toBe(true);
+    expect(r.finalUrl).toBe(raw);
+    expect(r.text).toContain('#define OID_802_3_PERMANENT_ADDRESS 0x01010101');
+    expect(r.text).toContain(WEB_UNTRUSTED_MARKER);
+    expect(called).toEqual([raw]);
+    expect(looked).toEqual(['github.com', 'raw.githubusercontent.com']);
+  });
+
+  it('falls back to the original blob URL when the raw file is missing (404)', async () => {
+    const f: typeof fetch = async (input) => {
+      if (String(input) === raw) return makeResponse('404: Not Found', { status: 404, headers: { 'content-type': 'text/plain' } });
+      return makeResponse('<html><body><main><h1>ntddndis.h</h1><p>Pagina GitHub originale con il contenuto del file e abbastanza testo da essere considerata sostanziale per la selezione del main.</p></main></body></html>');
+    };
+    const r = await runWebFetch(blob, {}, { fetchImpl: f, lookupImpl: async () => [{ address: '140.82.121.4', family: 4 }], mock: false });
+    expect(r.ok).toBe(true);
+    expect(r.finalUrl).toBe(blob);
+    expect(r.text).toContain('# ntddndis.h');
+  });
+
+  it('never fetches the raw host when it resolves to a private IP (SSRF), and still serves the public original', async () => {
+    const called: string[] = [];
+    const lookup = async (host: string): Promise<LookupRecord[]> =>
+      host === 'raw.githubusercontent.com' ? [{ address: '10.0.0.5', family: 4 }] : [{ address: '140.82.121.4', family: 4 }];
+    const f: typeof fetch = async (input) => {
+      called.push(String(input));
+      return makeResponse('<html><body><p>originale</p></body></html>');
+    };
+    const r = await runWebFetch(blob, {}, { fetchImpl: f, lookupImpl: lookup, mock: false });
+    expect(called).toEqual([blob]);
+    expect(r.finalUrl).toBe(blob);
+  });
+});
+
+describe('htmlToMarkdown: structured Markdown for docs, specs and code', () => {
+  const page = `<!doctype html><html><head><title>GetSystemFirmwareTable function</title><style>.x{}</style></head><body>
+    <header class="site"><a href="/">Microsoft Learn</a><nav><a href="/a">Docs</a><a href="/b">Training</a></nav></header>
+    <div class="breadcrumbs"><a>Windows</a> / <a>Win32</a></div>
+    <aside><h3>In questo articolo</h3><ul><li>Sintassi</li></ul></aside>
+    <main id="main">
+      <h1>GetSystemFirmwareTable function (sysinfoapi.h)</h1>
+      <p>Retrieves the specified firmware table from the <code>firmware table provider</code>. Raw SMBIOS data is returned with the <b>RSMB</b> signature.</p>
+      <h2>Syntax</h2>
+      <pre><code class="lang-cpp">UINT GetSystemFirmwareTable(
+  [in]  DWORD FirmwareTableProviderSignature,
+  [out] PVOID pFirmwareTableBuffer,
+        DWORD BufferSize
+);
+#include &lt;windows.h&gt;
+if (a &amp;&amp; b) {}</code></pre>
+      <h2>Structure</h2>
+      <table><thead><tr><th>Offset</th><th>Name</th><th>Type</th></tr></thead>
+        <tbody><tr><td>0x00</td><td>Used20CallingMethod</td><td><code>BYTE</code></td></tr>
+        <tr><td>0x04</td><td>Length</td><td>DWORD | size</td></tr></tbody></table>
+      <div class="feedback"><button>Yes</button><button>No</button> Was this page helpful?</div>
+      <script>trackPageView()</script>
+    </main>
+    <footer>© Microsoft 2026 · Privacy · Terms</footer>
+  </body></html>`;
+
+  it('keeps only <main>, drops nav/header/footer/aside/breadcrumbs/scripts/feedback', () => {
+    const md = htmlToMarkdown(page);
+    for (const noise of ['Training', 'In questo articolo', 'Windows / Win32', 'Privacy', 'trackPageView', 'Was this page helpful', '.x{}']) {
+      expect(md).not.toContain(noise);
+    }
+    expect(md).toContain('# GetSystemFirmwareTable function (sysinfoapi.h)');
+    expect(md).toContain('## Syntax');
+    expect(md).toContain('## Structure');
+    expect(md).toContain('`firmware table provider`');
+  });
+
+  it('turns <pre><code> into a fenced block with indentation, newlines and decoded entities intact', () => {
+    const md = htmlToMarkdown(page);
+    expect(md).toContain(
+      '```cpp\nUINT GetSystemFirmwareTable(\n  [in]  DWORD FirmwareTableProviderSignature,\n  [out] PVOID pFirmwareTableBuffer,\n        DWORD BufferSize\n);\n#include <windows.h>\nif (a && b) {}\n```',
+    );
+  });
+
+  it('converts tables into clean Markdown tables (pipes escaped, inline code kept)', () => {
+    const md = htmlToMarkdown(page);
+    expect(md).toContain('| Offset | Name | Type |\n| --- | --- | --- |\n| 0x00 | Used20CallingMethod | `BYTE` |\n| 0x04 | Length | DWORD \\| size |');
+  });
+
+  it('falls back to <body> when <main> is not substantial, keeps the H1 of an article header, and uses <title> when there is no H1', () => {
+    const tinyMain = '<html><body><main><p>Hi</p></main><div><h2>Real content</h2><p>' + 'parole '.repeat(120) + '</p></div></body></html>';
+    expect(htmlToMarkdown(tinyMain)).toContain('## Real content');
+    const article = '<html><body><article><header><h1>Titolo articolo</h1><span>12 min read · share</span></header><p>' + 'testo '.repeat(100) + '</p></article></body></html>';
+    const md = htmlToMarkdown(article);
+    expect(md).toContain('# Titolo articolo');
+    expect(md).not.toContain('12 min read');
+    expect(htmlToMarkdown('<html><head><title>Solo titolo</title></head><body><p>corpo</p></body></html>')).toMatch(/^# Solo titolo\n\ncorpo$/);
+  });
+
+  it('web_fetch returns Markdown for text/html pages and raw text for text/plain', async () => {
+    const f: typeof fetch = async () => makeResponse(page);
+    const r = await runWebFetch('https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable', {}, {
+      fetchImpl: f,
+      lookupImpl: async () => [{ address: '13.107.246.40', family: 4 }],
+      mock: false,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain('```cpp');
+    expect(r.text).toContain('| Offset | Name | Type |');
+    expect(r.text).not.toContain('Training');
+  });
+});
+
+describe('web_search: parallel technical grounding + LRU cache', () => {
+  beforeEach(() => clearWebSearchCache());
+
+  it('classifies technical queries (APIs, macros, headers, WDK/SMBIOS/RFC) and StackOverflow-worthy ones', () => {
+    for (const q of [
+      'OID_802_3_PERMANENT_ADDRESS OID_802_3_CURRENT_ADDRESS ntddndis.h',
+      'SMBIOS structure type 0 type 1 type 2 serial number offset',
+      'GetSystemFirmwareTable RSMB Windows WDK',
+      'RFC 7231 caching headers',
+      'IOCTL_NDIS_QUERY_GLOBAL_STATS example',
+    ]) {
+      expect(isTechnicalQuery(q)).toBe(true);
+    }
+    for (const q of ['ricetta pizza napoletana', 'meteo roma domani', 'python docs']) expect(isTechnicalQuery(q)).toBe(false);
+    expect(wantsStackOverflow('LNK2019 unresolved external symbol NdisMIndicateStatusEx')).toBe(true);
+    expect(wantsStackOverflow('TS2322 error typescript generic')).toBe(true);
+    expect(wantsStackOverflow('OID_802_3_PERMANENT_ADDRESS ntddndis.h')).toBe(false);
+  });
+
+  it('technical queries hit DuckDuckGo + Microsoft Learn IN PARALLEL, merge, dedupe by canonical URL and rank authority first', async () => {
+    const started: Record<string, number> = {};
+    const finished: Record<string, number> = {};
+    let clock = 0;
+    const docUrl = 'https://learn.microsoft.com/en-us/windows-hardware/drivers/network/oid-802-3-permanent-address';
+    const f: typeof fetch = async (input) => {
+      const u = String(input);
+      const key = u.includes('duckduckgo') ? 'ddg' : u.includes('learn.microsoft.com/api/search') ? 'learn' : u.includes('stackexchange') ? 'so' : 'other';
+      started[key] = ++clock;
+      await new Promise((r) => setTimeout(r, key === 'ddg' ? 40 : 5));
+      finished[key] = ++clock;
+      if (key === 'ddg') {
+        return makeResponse(
+          `<div class="result"><a class="result__a" href="${docUrl}?utm_source=ddg">OID_802_3_PERMANENT_ADDRESS - Windows drivers</a><a class="result__snippet">OID_802_3_PERMANENT_ADDRESS returns the permanent MAC address (ntddndis.h).</a></div>` +
+            '<div class="result"><a class="result__a" href="https://forum.example.net/t/mac">MAC address change OID_802_3_PERMANENT_ADDRESS forum</a><a class="result__snippet">random forum thread about OID_802_3_PERMANENT_ADDRESS</a></div>',
+        );
+      }
+      if (key === 'learn') {
+        return makeResponse(
+          JSON.stringify({
+            results: [
+              { title: 'OID_802_3_PERMANENT_ADDRESS - Windows drivers', url: docUrl, description: 'The OID_802_3_PERMANENT_ADDRESS OID returns the permanent address (ntddndis.h).' },
+              { title: 'OID_802_3_CURRENT_ADDRESS - Windows drivers', url: 'https://learn.microsoft.com/en-us/windows-hardware/drivers/network/oid-802-3-current-address', description: 'OID_802_3_CURRENT_ADDRESS current MAC address, ntddndis.h.' },
+            ],
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return makeResponse('', { status: 404 });
+    };
+    const r = await runWebSearch('OID_802_3_PERMANENT_ADDRESS OID_802_3_CURRENT_ADDRESS ntddndis.h', { source: 'web', maxResults: 5 }, { fetchImpl: f, mock: false });
+    expect(r.ok).toBe(true);
+    expect(started.learn).toBeLessThan(finished.ddg); // MS Learn started before DuckDuckGo answered: real parallelism
+    expect(started.so).toBeUndefined(); // not an error/language query
+    const urls = r.results.map((x) => x.url.split('?')[0]);
+    expect(urls.filter((u) => u === docUrl)).toHaveLength(1); // deduplicated across backends
+    expect(urls).toContain('https://learn.microsoft.com/en-us/windows-hardware/drivers/network/oid-802-3-current-address');
+    expect(r.results[0].url).toContain('learn.microsoft.com');
+  });
+
+  it('adds StackOverflow in parallel for error-style technical queries; non-technical queries stay DuckDuckGo-only', async () => {
+    const called: string[] = [];
+    const f: typeof fetch = async (input) => {
+      called.push(String(input));
+      return makeResponse(JSON.stringify({ results: [], items: [], query: { search: [] } }), { headers: { 'content-type': 'application/json' } });
+    };
+    await runWebSearch('LNK2019 unresolved external symbol NdisMIndicateStatusEx', { source: 'web' }, { fetchImpl: f, mock: false });
+    const firstRound = called.slice(0, 3).join(' ');
+    expect(firstRound).toContain('duckduckgo.com');
+    expect(firstRound).toContain('learn.microsoft.com/api/search');
+    expect(firstRound).toContain('api.stackexchange.com');
+
+    called.length = 0;
+    const html: typeof fetch = async (input) => {
+      called.push(String(input));
+      return makeResponse('<a class="result__a" href="https://www.example.org/pizza">Ricetta pizza napoletana</a><a class="result__snippet">ricetta pizza napoletana originale</a>');
+    };
+    const r = await runWebSearch('ricetta pizza napoletana', { source: 'web' }, { fetchImpl: html, mock: false });
+    expect(r.results.length).toBeGreaterThan(0);
+    expect(called.every((u) => u.includes('duckduckgo.com'))).toBe(true);
+  });
+
+  it('caches identical searches for 5 minutes (LRU, max 64), never caches empty results, and is bypassed by default with an injected fetch or in mock mode', async () => {
+    let calls = 0;
+    const f: typeof fetch = async (input) => {
+      calls++;
+      const q = new URL(String(input)).searchParams.get('q') ?? '';
+      return makeResponse(`<a class="result__a" href="https://docs.python.org/3/${encodeURIComponent(q)}">Python ${q}</a><a class="result__snippet">python ${q} official docs</a>`);
+    };
+    const opts = { fetchImpl: f, mock: false, cache: true };
+    const a = await runWebSearch('python asyncio', { source: 'web' }, opts);
+    const b = await runWebSearch('Python   ASYNCIO', { source: 'web' }, opts);
+    expect(calls).toBe(1);
+    expect(b).toEqual(a);
+    expect(webSearchCacheSize()).toBe(1);
+
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + SEARCH_CACHE_TTL_MS + 1);
+    try {
+      await runWebSearch('python asyncio', { source: 'web' }, opts);
+      expect(calls).toBe(2); // expired entry refetched
+    } finally {
+      spy.mockRestore();
+    }
+
+    clearWebSearchCache();
+    for (let i = 0; i < SEARCH_CACHE_MAX_ENTRIES + 1; i++) await runWebSearch(`python topic${i}`, { source: 'web' }, opts);
+    expect(webSearchCacheSize()).toBe(SEARCH_CACHE_MAX_ENTRIES);
+    const before = calls;
+    await runWebSearch('python topic0', { source: 'web' }, opts); // evicted (oldest)
+    expect(calls).toBe(before + 1);
+    await runWebSearch(`python topic${SEARCH_CACHE_MAX_ENTRIES}`, { source: 'web' }, opts); // still cached
+    expect(calls).toBe(before + 1);
+
+    clearWebSearchCache();
+    const empty: typeof fetch = async () => makeResponse('<div id="links"></div>');
+    await runWebSearch('python nothing here', { source: 'web' }, { fetchImpl: empty, mock: false, cache: true });
+    expect(webSearchCacheSize()).toBe(0);
+    await runWebSearch('python asyncio', { source: 'web' }, { fetchImpl: f, mock: false });
+    expect(webSearchCacheSize()).toBe(0); // injected transport: cache off by default
+    await runWebSearch('python asyncio', { source: 'web' }, { mock: true, cache: true });
+    expect(webSearchCacheSize()).toBe(0); // mock mode bypasses the cache
   });
 });

@@ -1,5 +1,6 @@
 // AgentRunner: conversation state, tool loop, approvals, compaction, /goal loop, sessions (no electron).
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { modeFromSlash, modeMeta, parseSlash, RETIRED_COMMANDS, SLASH_COMMANDS } from '../../shared/modes';
@@ -60,6 +61,19 @@ import { decideStepThinking, splitThink, type ThinkInput } from './thinking';
 import { normalizeToolCalls, toWireToolCall, type ParsedToolCall } from './tool-parser';
 import { formatExplorerResult, runExplorer } from './explorer';
 import {
+  AUDITOR_MAX_ROUNDS,
+  buildAuditFixPrompt,
+  buildStubGatePrompt,
+  formatAuditResult,
+  formatStubHits,
+  runFreshEyesAudit,
+  scanForStubs,
+  type AuditCommandRecord,
+  type AuditorResult,
+  type StubHit,
+} from './auditor';
+import { lineDiff } from '../vault/line-diff';
+import {
   buildCreateTodoNudge,
   buildResumeContext,
   buildStaleTodoNudge,
@@ -108,6 +122,14 @@ export interface AgentRunnerOptions {
 
 const MAX_JSON_RETRIES = 2;
 const TOOL_PREVIEW_CHARS = 4000;
+/** Files larger than this are not snapshotted before the first edit (stub baseline / auditor diff). */
+const BASELINE_MAX_BYTES = 1_500_000;
+/** Real run_command outcomes kept for the Fresh-Eyes Auditor. */
+const AUDIT_COMMANDS_KEPT = 6;
+const AUDIT_DIFF_MAX_FILES = 12;
+const MAX_STUB_NUDGES = 2;
+/** /goal compacts a bit earlier: IQ2_S attention degrades past ~65–70% of the window on long autonomous runs. */
+const GOAL_COMPACT_THRESHOLD_CAP = 0.62;
 const TAIL_MESSAGES = 6;
 const SAVE_DEBOUNCE_MS = 400;
 const BUSY_TEXT = 'L’agente è occupato: attendi la fine del turno oppure usa /stop.';
@@ -480,6 +502,13 @@ export class AgentRunner {
   private readonly workingMemory = new SessionWorkingMemory();
   private readonly tracker = new FailureTracker();
   private readonly touched = new Map<string, { added: number; deleted: number }>();
+  /**
+   * Content of each file before its first edit since the last user prompt / goal start (null = did not exist).
+   * Lets the stub scanner ignore pre-existing markers and gives the Fresh-Eyes Auditor an exact diff, in or out of git.
+   */
+  private readonly editBaseline = new Map<string, string | null>();
+  /** Last real run_command outcomes (command, ok, output tail) for the Fresh-Eyes Auditor. */
+  private recentCommands: AuditCommandRecord[] = [];
   private commandLog: string[] = [];
   private goalNote: GoalNoteSpec | null = null;
   private doneTodoTitles = new Set<string>();
@@ -1052,6 +1081,7 @@ export class AgentRunner {
       this.state.planReady = false;
       this.goalNote = note;
       this.commandLog = [];
+      this.recentCommands = [];
       this.doneTodoTitles.clear();
       if (note && note.todos.length > 0) {
         this.state.todos = note.todos.slice(0, 50).map((title, i) => ({ id: `todo-${i + 1}`, title: title.slice(0, 200), status: 'pending' as const }));
@@ -1084,11 +1114,15 @@ export class AgentRunner {
         startedAt: Date.now(),
       };
       this.state.goal = goal;
+      this.refreshContext(); // the /goal compaction threshold applies from the first state update
       this.emitState();
 
       let prompt = buildGoalStartPrompt(goalText);
       let displayText: string | undefined = note ? `/goal da nota: ${goalText.split('\n')[0].slice(0, 120)}` : `/goal ${goalText}`;
       let nextIsAudit = false;
+      /** The next turn fixes the issues of a refused Fresh-Eyes audit: its GOAL_COMPLETE goes straight back to the auditor. */
+      let nextIsAuditFix = false;
+      let auditorRounds = 0;
       let finalPhase: GoalPhase = 'max_cycles';
 
       try {
@@ -1101,7 +1135,8 @@ export class AgentRunner {
             this.addSystem('info', nextIsAudit ? `${label}: auto-audit obbligatorio di completamento` : label);
           }
           const wasAudit = nextIsAudit;
-          const out = await this.turn(prompt, { showUser: cycle === 1, displayText, cycle, audit: wasAudit, vaultPrompt });
+          const wasAuditFix = nextIsAuditFix;
+          const out = await this.turn(prompt, { showUser: cycle === 1, displayText, cycle, audit: wasAudit || wasAuditFix, vaultPrompt });
           displayText = undefined;
           await this.autosave();
 
@@ -1118,15 +1153,30 @@ export class AgentRunner {
             break;
           }
           if (out.text.includes(GOAL_COMPLETE)) {
-            if (wasAudit) {
-              finalPhase = 'done';
-              break;
+            if (wasAudit || wasAuditFix) {
+              // Fresh-Eyes gate: deterministic stub scan + isolated read-only reviewer before accepting GOAL_COMPLETE.
+              const gate = await this.freshEyesGate(goalText, auditorRounds + 1, signal);
+              if (signal.aborted) {
+                finalPhase = 'stopped';
+                break;
+              }
+              if (gate.accept) {
+                finalPhase = 'done';
+                break;
+              }
+              auditorRounds++;
+              nextIsAudit = false;
+              nextIsAuditFix = true;
+              prompt = gate.prompt;
+              continue;
             }
             nextIsAudit = true;
+            nextIsAuditFix = false;
             prompt = buildGoalAuditPrompt(goalText, await this.vaultAuditExtra());
             continue;
           }
           nextIsAudit = false; // an audit that did not conclude with COMPLETE must be repeated later
+          nextIsAuditFix = false;
           prompt = buildGoalContinuePrompt(goalText, this.state.todos);
         }
       } finally {
@@ -1134,6 +1184,7 @@ export class AgentRunner {
         this.state.mode = 'code';
         this.state.activeCommand = null;
         this.goalNote = null;
+        this.refreshContext();
         this.emitState();
       }
       if (finalPhase === 'done') this.createDecisionDraft(goalText);
@@ -1314,6 +1365,7 @@ export class AgentRunner {
     );
     const hadPriorWork = this.messages.length > 0 || this.state.todos.length > 0 || this.touched.size > 0 || this.workingMemory.hasEditedFiles();
     const uiId = o.showUser ? randomUUID() : undefined;
+    if (o.showUser) this.editBaseline.clear(); // a new user prompt (or goal start) opens a new change set
     this.messages.push(uiId ? { role: 'user', content: userText, uiId } : { role: 'user', content: userText });
     if (uiId) {
       this.addUi({ id: uiId, kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
@@ -1377,6 +1429,7 @@ export class AgentRunner {
     let lastCommandFailed = false;
     let verificationNudges = 0;
     let todoSyncNudges = 0;
+    let stubNudges = 0;
     const readOnly = modeMeta(this.state.mode).readOnly;
     const turnToolState: TurnToolState = {
       readOnly,
@@ -1404,7 +1457,7 @@ export class AgentRunner {
           this.state.thinkActive = thinking;
           this.emitState();
         }
-        const gen = await this.generate(thinking, signal, plan.maxTokens);
+        const gen = await this.generate(thinking, signal, plan.maxTokens, thinking ? plan.reasoningBudget : undefined);
         step.index++;
         step.afterTruncation = gen.truncated;
         finalText = truncatedText + gen.text;
@@ -1436,6 +1489,19 @@ export class AgentRunner {
         lastChunk = '';
         stalledChunks = 0;
         if (gen.calls.length === 0) {
+          // Anti-stub gate (deterministic, 0 GPU): placeholders the agent left in production code it touched this turn
+          // block the closure of a coding turn (and of a /goal turn claiming GOAL_COMPLETE) with exact file:line hits.
+          if (!readOnly && touchedCodeFiles.size > 0 && stubNudges < MAX_STUB_NUDGES && (this.state.mode !== 'goal' || finalText.includes(GOAL_COMPLETE))) {
+            const hits = scanForStubs(this.opts.getRoot() ?? '', touchedCodeFiles, { baseline: this.editBaseline });
+            if (hits.length > 0) {
+              stubNudges++;
+              step.afterCodeRead = false;
+              step.afterFailure = true;
+              this.addSystem('warn', `Segnaposto nel codice modificato: ${hits.length} (${hits.slice(0, 3).map((h) => `${h.file}:${h.line}`).join(', ')}). Chiusura bloccata finché non sono implementati.`);
+              this.messages.push({ role: 'user', content: buildStubGatePrompt(hits) });
+              continue;
+            }
+          }
           // Automatic verification gate: in coding modes, if code/script files were modified and never verified
           // after the last edit (or the last command failed), force one real test round before concluding.
           // Skip when a timeout occurred after the last edit to avoid re-entering interactive hang loops.
@@ -1631,7 +1697,7 @@ export class AgentRunner {
     ctx.max = max;
     ctx.used = used;
     ctx.pct = Math.min(100, Math.round((used / max) * 100));
-    ctx.threshold = this.opts.getSettings().compactThreshold;
+    ctx.threshold = this.compactThreshold();
     ctx.breakdown = { system: sysNoVault, vault: Math.max(0, sys - sysNoVault), history, tools };
   }
 
@@ -1639,6 +1705,7 @@ export class AgentRunner {
     thinking: boolean,
     signal: AbortSignal,
     maxTokens?: number,
+    reasoningBudget?: number,
   ): Promise<{
     text: string;
     calls: ParsedToolCall[];
@@ -1672,6 +1739,7 @@ export class AgentRunner {
         nCtx: this.opts.getNCtx(),
         promptTokens: Math.round(rawEstimate * this.calibration),
         maxTokens,
+        reasoningBudget,
         signal,
         onDelta: (d) => {
           const m = ensureUi();
@@ -1864,6 +1932,7 @@ export class AgentRunner {
       this.addUi(card);
     }
 
+    if (!readOnly && (call.name === 'edit_file' || call.name === 'write_file')) this.snapshotBaseline(filePath ?? String(args.path ?? ''), root);
     this.setPhase('tool');
     const started = Date.now();
     const res = await executeTool(call.name, args, {
@@ -1900,6 +1969,10 @@ export class AgentRunner {
     if (call.name === 'run_command') {
       commandTarget = normalizeCommandTarget(command);
       turnState.probesSinceEdit++;
+      // Build/test outcomes for the Fresh-Eyes Auditor: read-only probes are skipped unless they failed.
+      if (res.status !== 'done' || !isReadOnlyCommand(command)) {
+        this.recordCommandForAudit(command, res.status === 'done', Boolean(res.timedOut), res.output);
+      }
       if (res.timedOut) {
         // Never prepend ANTI_SIMPLIFY_ERROR_HINT on timeouts: tools.ts already includes [DIAGNOSI TIMEOUT / BLOCCO INTERATTIVO].
         commandTimedOut = true;
@@ -2042,6 +2115,159 @@ export class AgentRunner {
     }
   }
 
+  // ------------------------------------------------------------ fresh-eyes audit & anti-stub helpers
+  private resolveWorkspacePath(file: string, root: string | null = this.opts.getRoot()): string {
+    return path.isAbsolute(file) ? file : path.join(root ?? '', file);
+  }
+
+  private readTextOrNull(abs: string): string | null {
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size > BASELINE_MAX_BYTES) return null;
+      return fs.readFileSync(abs, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  /** Records a file's content before its FIRST edit of the current change set (null when it did not exist yet). */
+  private snapshotBaseline(file: string, root: string | null): void {
+    if (!file || this.editBaseline.has(file)) return;
+    this.editBaseline.set(file, this.readTextOrNull(this.resolveWorkspacePath(file, root)));
+  }
+
+  private recordCommandForAudit(command: string, ok: boolean, timedOut: boolean, output: string): void {
+    const cmd = command.replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!cmd) return;
+    this.recentCommands.push({ command: cmd, ok, timedOut, tail: output.length > 900 ? output.slice(-900) : output });
+    if (this.recentCommands.length > AUDIT_COMMANDS_KEPT) this.recentCommands.splice(0, this.recentCommands.length - AUDIT_COMMANDS_KEPT);
+  }
+
+  /** Exact diff of the current change set: baseline snapshot vs disk (works outside git), git diff as fallback. */
+  private async buildAuditDiff(files: readonly string[]): Promise<string> {
+    const parts: string[] = [];
+    for (const file of files.slice(0, AUDIT_DIFF_MAX_FILES)) {
+      const before = this.editBaseline.get(file);
+      const after = this.readTextOrNull(this.resolveWorkspacePath(file));
+      if (before !== undefined && after !== null) {
+        if (before === after) continue;
+        const d = lineDiff(before ?? '', after, 400);
+        const body = d.hunks
+          .map((h) => [h.header, ...h.lines.map((l) => `${l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' '}${l.text}`)].join('\n'))
+          .join('\n');
+        parts.push(`--- a/${file}${before === null ? ' (nuovo file)' : ''}\n+++ b/${file}\n${body}${d.truncated ? '\n[… diff troncato …]' : ''}`);
+        continue;
+      }
+      try {
+        const raw = await this.opts.git.rawDiff(file);
+        if (raw.trim()) parts.push(raw.trim());
+      } catch {
+        if (after !== null) parts.push(`--- ${file} (estratto, diff non disponibile)\n${truncateMiddle(after, 1500)}`);
+      }
+    }
+    return parts.join('\n');
+  }
+
+  /**
+   * Fresh-Eyes gate run before /goal accepts GOAL_COMPLETE: deterministic stub scan of the goal's change set + an
+   * isolated read-only reviewer that sees ONLY the goal, files + diff, real build/test outcomes and stub hits.
+   * CRITICO/ALTO issues (or stubs) refuse the completion and return the fix prompt for the coder (max
+   * AUDITOR_MAX_ROUNDS reviewer rounds per goal). Reviewer infrastructure errors never block the goal.
+   */
+  private async freshEyesGate(goalText: string, round: number, signal: AbortSignal): Promise<{ accept: true } | { accept: false; prompt: string }> {
+    const settings = this.opts.getSettings();
+    const root = this.opts.getRoot() ?? '';
+    const files = [...this.editBaseline.keys()];
+    const stubHits: StubHit[] = scanForStubs(root, files, { baseline: this.editBaseline });
+    if (round > AUDITOR_MAX_ROUNDS) {
+      if (stubHits.length > 0) {
+        this.addSystem('warn', `Fresh-Eyes Audit: round esauriti (${AUDITOR_MAX_ROUNDS}); restano segnaposto da verificare a mano:\n${formatStubHits(stubHits, 8)}`);
+      }
+      return { accept: true };
+    }
+    const runReviewer = settings.goalFreshEyesAudit !== false;
+    if (!runReviewer && stubHits.length === 0) return { accept: true };
+
+    const card: ToolMessage = {
+      id: randomUUID(),
+      kind: 'tool',
+      ts: Date.now(),
+      tool: 'fresh_eyes_audit',
+      title: `Fresh-Eyes Audit · round ${round}/${AUDITOR_MAX_ROUNDS} · ${files.length} file`,
+      args: { round, maxRounds: AUDITOR_MAX_ROUNDS, files: files.length },
+      status: 'running',
+      output: '',
+      durationMs: null,
+      mutating: false,
+      filePath: null,
+    };
+    this.addUi(card);
+    this.setPhase('tool');
+    const started = Date.now();
+    const progress: string[] = stubHits.length ? [`Scanner segnaposto: ${stubHits.length} trovati`] : ['Scanner segnaposto: nessuno'];
+    let result: AuditorResult | null = null;
+    if (runReviewer) {
+      try {
+        result = await runFreshEyesAudit({
+          goal: goalText,
+          round,
+          maxRounds: AUDITOR_MAX_ROUNDS,
+          files: files.map((file) => ({ file, ...(this.touched.get(file) ?? { added: 0, deleted: 0 }) })),
+          diff: await this.buildAuditDiff(files),
+          commands: this.recentCommands,
+          stubHits,
+          baseUrl: this.opts.serverUrl(),
+          model: this.opts.getModelAlias?.() ?? null,
+          nCtx: this.opts.getNCtx(),
+          root,
+          settings,
+          git: this.opts.git,
+          think: this.state.think,
+          signal,
+          onProgress: (p) => {
+            progress.push(`Revisore · passo ${p.step}/${p.maxSteps}${p.tool ? ` · ${p.tool}${p.detail ? ` ${p.detail}` : ''}` : ''}`);
+            this.updateUi(card.id, { output: truncateMiddle(progress.join('\n'), TOOL_PREVIEW_CHARS) });
+          },
+        });
+      } catch (err) {
+        if (isAbort(err, signal)) {
+          this.updateUi(card.id, { status: 'error', output: 'Audit interrotto dall’utente.', durationMs: Date.now() - started });
+          return { accept: true };
+        }
+        result = null;
+        progress.push(`Errore del revisore: ${(err as Error).message}`);
+      }
+    }
+    const reviewerFailed = runReviewer && (!result || result.stopReason === 'error');
+    const blockingIssues = result?.issues.filter((i) => i.severity === 'CRITICO' || i.severity === 'ALTO') ?? [];
+    const blocked = stubHits.length > 0 || Boolean(result?.blocking);
+    const report = [
+      result ? formatAuditResult(result, round) : progress.join('\n'),
+      stubHits.length ? `\nSegnaposto (scanner deterministico):\n${formatStubHits(stubHits)}` : '',
+    ].join('');
+    this.updateUi(card.id, { status: blocked ? 'error' : 'done', output: truncateMiddle(report, TOOL_PREVIEW_CHARS), durationMs: Date.now() - started });
+    if (!blocked) {
+      if (reviewerFailed) this.addSystem('warn', 'Fresh-Eyes Audit non concluso (errore del revisore): completamento accettato sulla base dell’auto-audit.');
+      else this.addSystem('info', `Fresh-Eyes Audit superato (round ${round}/${AUDITOR_MAX_ROUNDS}).`);
+      return { accept: true };
+    }
+    const reasons = [blockingIssues.length ? `${blockingIssues.length} problemi CRITICO/ALTO` : '', stubHits.length ? `${stubHits.length} segnaposto` : '']
+      .filter(Boolean)
+      .join(' + ');
+    this.addSystem('warn', `Fresh-Eyes Audit (round ${round}/${AUDITOR_MAX_ROUNDS}): GOAL_COMPLETE rifiutato (${reasons}). Il coder corregge, ricompila e verifica.`);
+    return {
+      accept: false,
+      prompt: buildAuditFixPrompt({
+        goal: goalText,
+        round,
+        maxRounds: AUDITOR_MAX_ROUNDS,
+        issues: result?.issues ?? [],
+        stubHits,
+        goalCompleteMarker: GOAL_COMPLETE,
+      }),
+    };
+  }
+
   private waitApproval(id: string, signal: AbortSignal): Promise<ApprovalDecision> {
     return new Promise<ApprovalDecision>((resolve) => {
       const onAbort = () => {
@@ -2066,9 +2292,15 @@ export class AgentRunner {
   }
 
   /** Auto (threshold) or forced (/compact) compaction. Returns true if anything changed. */
+  /** Effective auto-compaction threshold: the user setting, capped at GOAL_COMPACT_THRESHOLD_CAP during /goal. */
+  private compactThreshold(): number {
+    const base = this.opts.getSettings().compactThreshold;
+    return this.state.mode === 'goal' ? Math.min(base, GOAL_COMPACT_THRESHOLD_CAP) : base;
+  }
+
   private async compact(force: boolean, signal: AbortSignal): Promise<boolean> {
     const max = this.nCtx();
-    const threshold = this.opts.getSettings().compactThreshold;
+    const threshold = this.compactThreshold();
     if (!force && this.usedTokens() / max < threshold) return false;
 
     const notes: string[] = [];

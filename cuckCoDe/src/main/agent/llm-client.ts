@@ -12,22 +12,18 @@ const DELTA_THROTTLE_MS = 40;
 const STATS_INTERVAL_MS = 250;
 /** HTTP statuses after which a request carrying `reasoning_content` is retried once without it. */
 const REASONING_RETRY_STATUS: ReadonlySet<number> = new Set([400, 422, 500]);
-/** HTTP statuses after which rejected llama-server extension fields (DRY / reasoning budget) are stripped once. */
+/** HTTP statuses after which rejected llama-server extension fields (reasoning budget) are stripped once. */
 const EXTENSION_REJECT_STATUS: ReadonlySet<number> = new Set([400, 422]);
 const BUDGET_ERROR_RE = /reasoning_budget|thinking_budget/i;
-const DRY_ERROR_RE = /\bdry_(?:multiplier|base|allowed_length|penalty_last_n|sequence_breakers)\b/i;
 /** Servers (normalized base URL) that rejected `reasoning_content` in input messages: it is stripped for them. */
 const reasoningRejected = new Set<string>();
 /** Servers that rejected per-request `reasoning_budget_tokens` / `reasoning_budget_message`. */
 const budgetRejected = new Set<string>();
-/** Servers that rejected per-request `dry_*` sampling parameters. */
-const dryRejected = new Set<string>();
 
-/** Test hook: forget which servers rejected native `reasoning_content`, reasoning budget, or DRY fields. */
+/** Test hook: forget which servers rejected native `reasoning_content` or the per-request reasoning budget. */
 export function resetReasoningSupport(): void {
   reasoningRejected.clear();
   budgetRejected.clear();
-  dryRejected.clear();
 }
 
 function hasReasoningContent(m: ChatMessage): boolean {
@@ -114,19 +110,15 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
     max_tokens: sampling.max_tokens,
     chat_template_kwargs: { enable_thinking: p.thinking },
   };
+  // Never any logit penalty on the wire (presence/repeat/frequency/DRY): see sampling.ts.
   if (sampling.min_p !== undefined) body.min_p = sampling.min_p;
-  if (sampling.presence_penalty !== undefined) body.presence_penalty = sampling.presence_penalty;
-  if (sampling.repeat_penalty !== undefined) body.repeat_penalty = sampling.repeat_penalty;
-  const sentDry = sampling.dry_multiplier !== undefined && !dryRejected.has(baseKey);
-  if (sentDry) {
-    body.dry_multiplier = sampling.dry_multiplier;
-    if (sampling.dry_base !== undefined) body.dry_base = sampling.dry_base;
-    if (sampling.dry_allowed_length !== undefined) body.dry_allowed_length = sampling.dry_allowed_length;
-    if (sampling.dry_penalty_last_n !== undefined) body.dry_penalty_last_n = sampling.dry_penalty_last_n;
-  }
   const sentBudget = sampling.reasoning_budget_tokens !== undefined && !budgetRejected.has(baseKey);
   if (sentBudget) {
+    // Both spellings: llama-server reads `thinking_budget_tokens` per request (honored when the CLI
+    // --reasoning-budget is -1, which start-server.ps1 uses by default) and forwards `reasoning_budget_tokens`
+    // to the sampler; sending the same value under both keys works with either code path.
     body.reasoning_budget_tokens = sampling.reasoning_budget_tokens;
+    body.thinking_budget_tokens = sampling.reasoning_budget_tokens;
     if (sampling.reasoning_budget_message !== undefined) body.reasoning_budget_message = sampling.reasoning_budget_message;
   }
   if (p.tools && p.tools.length > 0) {
@@ -159,30 +151,16 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   let res = await send(initialMessages);
   let consumedError: string | null = null;
   let strippedBudget = false;
-  let strippedDry = false;
-  if (!res.ok && (sentBudget || sentDry) && EXTENSION_REJECT_STATUS.has(res.status)) {
+  if (!res.ok && sentBudget && EXTENSION_REJECT_STATUS.has(res.status)) {
     consumedError = await res.text().catch(() => '');
-    const rejectBudget = sentBudget && BUDGET_ERROR_RE.test(consumedError);
-    const rejectDry = sentDry && DRY_ERROR_RE.test(consumedError);
-    if (rejectBudget || rejectDry) {
-      if (rejectBudget) {
-        delete body.reasoning_budget_tokens;
-        delete body.reasoning_budget_message;
-        strippedBudget = true;
-      }
-      if (rejectDry) {
-        delete body.dry_multiplier;
-        delete body.dry_base;
-        delete body.dry_allowed_length;
-        delete body.dry_penalty_last_n;
-        strippedDry = true;
-      }
+    if (BUDGET_ERROR_RE.test(consumedError)) {
+      delete body.reasoning_budget_tokens;
+      delete body.thinking_budget_tokens;
+      delete body.reasoning_budget_message;
+      strippedBudget = true;
       res = await send(initialMessages);
       consumedError = null;
-      if (res.ok) {
-        if (strippedBudget) budgetRejected.add(baseKey);
-        if (strippedDry) dryRejected.add(baseKey);
-      }
+      if (res.ok) budgetRejected.add(baseKey);
     }
   }
   if (!res.ok && nativeReasoning && !reasoningRejected.has(baseKey) && REASONING_RETRY_STATUS.has(res.status)) {
@@ -194,7 +172,6 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
     if (res.ok) {
       reasoningRejected.add(baseKey);
       if (strippedBudget) budgetRejected.add(baseKey);
-      if (strippedDry) dryRejected.add(baseKey);
     }
   }
   if (!res.ok) {

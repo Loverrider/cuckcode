@@ -16,6 +16,7 @@ import {
   Link2,
   ListChecks,
   Search,
+  ShieldCheck,
   SquareTerminal,
   Undo2,
   X,
@@ -53,6 +54,7 @@ const TOOL_ICONS: Record<string, LucideIcon> = {
   memory_search: Brain,
   memory_save: BookmarkPlus,
   memory_list_chats: Brain,
+  fresh_eyes_audit: ShieldCheck,
 };
 
 const WEB_SOURCE_LABEL: Record<string, string> = {

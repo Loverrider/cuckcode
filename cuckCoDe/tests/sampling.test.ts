@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEEP_REASONING_BUDGET,
   DEFAULT_NCTX,
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
+  LEAN_REASONING_BUDGET,
   buildSampling,
   clampMaxTokens,
   clampReasoningBudget,
@@ -10,33 +12,25 @@ import {
 } from '../src/main/agent/sampling';
 
 describe('sampling presets', () => {
-  it('thinking ON uses Qwen preset + DRY anti-loop sampling', () => {
-    expect(getSampling(true)).toEqual({
-      temperature: 0.6,
-      top_p: 0.95,
-      top_k: 20,
-      dry_multiplier: 0.8,
-      dry_base: 1.75,
-      dry_allowed_length: 4,
-      dry_penalty_last_n: 4096,
-    });
+  it('thinking ON uses the plain Qwen preset (no logit penalties, no DRY)', () => {
+    expect(getSampling(true)).toEqual({ temperature: 0.6, top_p: 0.95, top_k: 20 });
   });
-  it('thinking OFF (mechanical steps): low-noise anti-typo preset without DRY or repetition penalties', () => {
-    expect(getSampling(false)).toEqual({ temperature: 0.45, top_p: 0.85, top_k: 20, min_p: 0.05 });
+  it('thinking OFF (mechanical code/edit/tool steps): deterministic temp 0.3 + min_p, no penalties', () => {
+    expect(getSampling(false)).toEqual({ temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 });
   });
-  it('never sets presence_penalty or repeat_penalty on either preset; DRY is thinking-only', () => {
-    const on = getSampling(true);
-    const off = getSampling(false);
-    expect(on.presence_penalty).toBeUndefined();
-    expect(on.repeat_penalty).toBeUndefined();
-    expect(on.min_p).toBeUndefined();
-    expect(off.min_p).toBe(0.05);
-    expect(off.presence_penalty).toBeUndefined();
-    expect(off.repeat_penalty).toBeUndefined();
-    expect(off.dry_multiplier).toBeUndefined();
-    expect(off.dry_base).toBeUndefined();
-    expect(off.dry_allowed_length).toBeUndefined();
-    expect(off.dry_penalty_last_n).toBeUndefined();
+  it('ZERO logit penalties on every preset and every built request (IQ2_S corrupts paths/macros under any penalty)', () => {
+    const banned = /^(?:dry_|presence_penalty$|repeat_penalty$|frequency_penalty$|repeat_last_n$)/;
+    for (const params of [
+      getSampling(true),
+      getSampling(false),
+      buildSampling(true, 65536, 2000),
+      buildSampling(false, 65536, 2000),
+      buildSampling(true, 16384, 12000, null, LEAN_REASONING_BUDGET),
+    ]) {
+      expect(Object.keys(params).filter((k) => banned.test(k))).toEqual([]);
+    }
+    expect(getSampling(true).min_p).toBeUndefined();
+    expect(getSampling(false).min_p).toBe(0.05);
   });
 });
 
@@ -65,10 +59,13 @@ describe('clampMaxTokens', () => {
 });
 
 describe('clampReasoningBudget', () => {
-  it('defaults to 12288 when free max_tokens has ample headroom', () => {
-    expect(DEFAULT_REASONING_BUDGET).toBe(12288);
-    expect(clampReasoningBudget(61280)).toBe(12288);
-    expect(clampReasoningBudget(14128)).toBe(12288);
+  it('phase budgets: deep 8192 (default) / lean 4096 when free max_tokens has ample headroom', () => {
+    expect(DEEP_REASONING_BUDGET).toBe(8192);
+    expect(LEAN_REASONING_BUDGET).toBe(4096);
+    expect(DEFAULT_REASONING_BUDGET).toBe(DEEP_REASONING_BUDGET);
+    expect(clampReasoningBudget(61280)).toBe(8192);
+    expect(clampReasoningBudget(14128)).toBe(8192);
+    expect(clampReasoningBudget(61280, LEAN_REASONING_BUDGET)).toBe(4096);
   });
   it('clamps below max_tokens so thinking always leaves answer headroom on tight contexts', () => {
     expect(clampReasoningBudget(4096)).toBe(4096 - 1024);
@@ -96,8 +93,13 @@ describe('buildSampling', () => {
 
   it('attaches soft reasoning budget + message only on thinking steps and supports -1 disable', () => {
     const on = buildSampling(true, 65536, 2000);
-    expect(on.reasoning_budget_tokens).toBe(12288);
+    expect(on.reasoning_budget_tokens).toBe(8192);
     expect(on.reasoning_budget_message).toBe(DEFAULT_REASONING_BUDGET_MESSAGE);
+    expect(on.max_tokens).toBe(65536 - 2000 - 256); // the budget never shrinks the free max_tokens
+
+    const lean = buildSampling(true, 65536, 2000, null, LEAN_REASONING_BUDGET);
+    expect(lean.reasoning_budget_tokens).toBe(4096);
+    expect(lean.max_tokens).toBe(65536 - 2000 - 256);
 
     const tight = buildSampling(true, 16384, 12000);
     expect(tight.max_tokens).toBe(4128);

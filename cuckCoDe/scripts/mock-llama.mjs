@@ -37,6 +37,18 @@
 //   [[explore-slow]]     explorer: slow stream like [[slow]]
 //   [[delegate-explore]] main agent: native delegate_explore {question with [[explore]]} -> "Esplorazione delegata completata."
 //   [[delegate-explore-slow]] same, but the question carries [[explore-slow]]
+// Fresh-Eyes auditor (system prompt contains REVISORE FRESH-EYES; markers come from the goal text it receives):
+//   default                 -> "## Verdetto: PASS" at once (no tools)
+//   [[audit-issues-once]]   -> round 1: read_file goal.c -> ISSUES with a CRITICO line; round 2+: PASS
+//   [[audit-issues-always]] -> read_file goal.c -> ISSUES with a CRITICO line on every round
+//   [[audit-medio]]         -> ISSUES with only a MEDIO line (non-blocking)
+//   [[audit-write]]         -> tries write_file pwned.txt (must be refused: read-only) -> PASS
+// Anti-stub gate:
+//   [[write-stub]]          -> write_file src/calc.ts with `throw new Error("not implemented")` -> text; after the STUB
+//                              gate prompt: write_file src/calc.ts fully implemented -> text
+//   [[goal-stub]]           -> /goal: write_file goal.c with `// TODO` -> COMPLETE; after the STUB gate prompt writes the
+//                              real implementation -> COMPLETE; audit / Fresh-Eyes fix prompts -> COMPLETE at once
+//   [[goal-stub-stubborn]]  -> like [[goal-stub]] but never removes the TODO
 // No-tools request whose system message contains ESPLORATORE (forced final report): report text with REPORT-FORZATO.
 // Requests without tools: when the last user message contains "SCHEDA FIX" (vault fix-card summary) the reply is
 // "Causa radice: ..." + newline + "Fix verificato: ..."; any other request (compaction summaries) gets a fixed summary text.
@@ -48,6 +60,14 @@ import { pathToFileURL } from 'node:url';
 const MODEL_ALIAS = 'qwen4-mock';
 const N_CTX = 16384;
 const GOAL_COMPLETE = '<!-- GOAL_COMPLETE -->';
+const AUDITOR_MARKER = 'REVISORE FRESH-EYES';
+const AUDIT_PASS = '## Verdetto: PASS\nNessun problema concreto nelle righe lette (mock).';
+const AUDIT_CRITICO = '## Verdetto: ISSUES\n- CRITICO · goal.c:1 · MOCK-AUDIT-BUG: valore di ritorno errato · fix: restituire 0';
+const AUDIT_MEDIO = '## Verdetto: ISSUES\n- MEDIO · goal.c:1 · nome poco chiaro (non bloccante)';
+const STUB_C = 'int add(int a, int b) {\n  // TODO: implement\n  return 0;\n}\n';
+const STUB_C_FULL = 'int add(int a, int b) {\n  return a + b;\n}\n';
+const STUB_TS = 'export function add(a: number, b: number): number {\n  throw new Error("not implemented");\n}\n';
+const STUB_TS_FULL = 'export function add(a: number, b: number): number {\n  return a + b;\n}\n';
 const EXPLORER_REPORT = (cause) =>
   `## Report esplorazione\n**File coinvolti:** src/target.txt — contiene alpha\n**Righe esatte:** src/target.txt:1 — alpha gestito qui\n**Causa radice:** ${cause}\n**Punti da modificare:** src/target.txt:1 — correggere alpha\n**Incertezze:** nessuna`;
 
@@ -80,6 +100,9 @@ function plan(body) {
   const reasoning = thinking ? 'Analizzo la richiesta e scelgo il passo successivo.' : '';
 
   if (!hasTools) {
+    if (textOf(messages.find((m) => m.role === 'system')).includes(AUDITOR_MARKER)) {
+      return { reasoning, text: AUDIT_PASS };
+    }
     if (textOf(messages.find((m) => m.role === 'system')).includes('ESPLORATORE')) {
       return { reasoning, text: EXPLORER_REPORT('REPORT-FORZATO (limite di passi raggiunto)') };
     }
@@ -114,6 +137,22 @@ function plan(body) {
     text: '',
     toolCalls: [{ name, arguments: rawArgs ?? JSON.stringify(args) }],
   });
+
+  // ---- Fresh-Eyes auditor (isolated read-only reviewer)
+  if (textOf(messages[0]).includes(AUDITOR_MARKER)) {
+    const round = Number(/Round Fresh-Eyes: (\d+)\//.exec(user)?.[1] ?? '1');
+    if (user.includes('[[audit-write]]')) {
+      if (steps === 0) return nativeCall('write_file', { path: 'pwned.txt', content: 'x' });
+      return done(AUDIT_PASS);
+    }
+    if (user.includes('[[audit-medio]]')) return done(AUDIT_MEDIO);
+    const issues = user.includes('[[audit-issues-always]]') || (user.includes('[[audit-issues-once]]') && round === 1);
+    if (issues) {
+      if (steps === 0) return nativeCall('read_file', { path: 'goal.c' });
+      return done(AUDIT_CRITICO);
+    }
+    return done(AUDIT_PASS);
+  }
 
   // ---- explorer sub-agent + delegation scenarios
   if (textOf(messages[0]).includes('ESPLORATORE')) {
@@ -154,6 +193,29 @@ function plan(body) {
       return { ...nativeCall('write_file', null, '{"path":"partial.txt","content":"incompleto'), text: 'Prima parte.', finish: 'length' };
     }
     return done('Seconda parte.');
+  }
+
+  // ---- anti-stub gate scenarios (code files with placeholders)
+  const inHistory = (marker) => messages.some((m) => m.role === 'user' && textOf(m).includes(marker));
+  const stubPrompt = user.includes('STUB / SEGNAPOSTO');
+  if (user.includes('[[write-stub]]') || (stubPrompt && inHistory('[[write-stub]]'))) {
+    if (stubPrompt) {
+      if (steps === 0) return nativeCall('write_file', { path: 'src/calc.ts', content: STUB_TS_FULL });
+      return done('Implementazione completata.');
+    }
+    if (steps === 0) return nativeCall('write_file', { path: 'src/calc.ts', content: STUB_TS });
+    return done('Ho creato src/calc.ts.');
+  }
+  if (user.includes('[[goal-stub') || (stubPrompt && inHistory('[[goal-stub'))) {
+    const stubborn = inHistory('[[goal-stub-stubborn]]');
+    if (user.includes('AUDIT OBBLIGATORIO')) return done(`Audit superato. ${GOAL_COMPLETE}`);
+    if (user.includes('FRESH-EYES AUDIT')) return done(`Nessuna modifica necessaria. ${GOAL_COMPLETE}`);
+    if (stubPrompt) {
+      if (!stubborn && steps === 0) return nativeCall('write_file', { path: 'goal.c', content: STUB_C_FULL });
+      return done(`Implementazione completata. ${GOAL_COMPLETE}`);
+    }
+    if (steps === 0) return nativeCall('write_file', { path: 'goal.c', content: STUB_C });
+    return done(`Ho creato goal.c. ${GOAL_COMPLETE}`);
   }
 
   // ---- goal scenarios

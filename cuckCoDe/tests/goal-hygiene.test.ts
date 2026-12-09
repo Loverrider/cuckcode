@@ -1,0 +1,65 @@
+// Pillar 5: context hygiene on long /goal runs (earlier auto-compaction for IQ2_S attention).
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { trimOldToolOutputs } from '../src/main/agent/context';
+import type { ChatMessage } from '../src/main/agent/chat-types';
+import { DEFAULT_SETTINGS } from '../src/main/services/settings-store';
+import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
+
+describe('/goal effective compaction threshold', () => {
+  let mock: MockLlama;
+  const harnesses: Harness[] = [];
+  beforeAll(async () => {
+    mock = await startMockLlama({ port: 0 });
+  });
+  afterAll(async () => {
+    await mock.close();
+  });
+  afterEach(() => {
+    while (harnesses.length) harnesses.pop()?.cleanup();
+    mock.requests.length = 0;
+  });
+  const thresholds = (h: Harness, inGoal: boolean) =>
+    h.events.flatMap((e) => (e.type === 'state' && (e.state.mode === 'goal') === inGoal && e.state.context.used > 0 ? [e.state.context.threshold] : []));
+
+  it('caps the threshold at 0.62 during /goal without touching the user default (0.72)', async () => {
+    expect(DEFAULT_SETTINGS.compactThreshold).toBe(0.72);
+    const h = createHarness(mock, { goalAutoApprove: true });
+    harnesses.push(h);
+    await h.runner.submit('/goal [[goal]] crea goal.txt');
+    const inGoal = thresholds(h, true);
+    expect(inGoal.length).toBeGreaterThan(0);
+    expect(new Set(inGoal)).toEqual(new Set([0.62]));
+    expect(h.settings.compactThreshold).toBe(0.72);
+
+    await h.runner.submit('[[native-tool]] crea native.txt');
+    expect(thresholds(h, false).at(-1)).toBe(0.72); // normal turns keep the user setting
+  });
+
+  it('never raises a stricter user threshold', async () => {
+    const h = createHarness(mock, { goalAutoApprove: true, compactThreshold: 0.55 });
+    harnesses.push(h);
+    await h.runner.submit('/goal [[goal]] crea goal.txt');
+    expect(new Set(thresholds(h, true))).toEqual(new Set([0.55]));
+  });
+});
+
+describe('trimOldToolOutputs keeps the last 2 rounds intact and compresses superseded run_command / read_file outputs', () => {
+  it('compresses old outputs (head + tail kept), leaves the 2 most recent rounds byte-identical', () => {
+    const big = (tag: string) => `${tag}-START ${'x'.repeat(3000)} ${tag}-END ExitCode: 1`;
+    const msgs: ChatMessage[] = [{ role: 'user', content: 'goal' }];
+    const tools = ['run_command', 'read_file', 'run_command', 'read_file'];
+    tools.forEach((name, i) => {
+      msgs.push({ role: 'assistant', content: '', tool_calls: [{ id: `c${i}`, type: 'function', function: { name, arguments: '{}' } }] });
+      msgs.push({ role: 'tool', tool_call_id: `c${i}`, name, content: big(`R${i}`) });
+    });
+    const { messages, changed } = trimOldToolOutputs(msgs);
+    expect(changed).toBe(2);
+    const outputs = messages.filter((m) => m.role === 'tool').map((m) => m.content);
+    expect(outputs[0].length).toBeLessThan(700);
+    expect(outputs[0]).toContain('R0-START');
+    expect(outputs[0]).toContain('ExitCode: 1'); // the tail (exit code / last errors) survives
+    expect(outputs[1]).toContain('R1-END ExitCode: 1');
+    expect(outputs[2]).toBe(big('R2'));
+    expect(outputs[3]).toBe(big('R3'));
+  });
+});

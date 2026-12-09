@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { buildSampling, getSampling } from '../src/main/agent/sampling';
+import { buildSampling, DEEP_REASONING_BUDGET, getSampling, LEAN_REASONING_BUDGET } from '../src/main/agent/sampling';
 import { decideStepThinking, decideThinking, type ThinkInput } from '../src/main/agent/thinking';
 import type { Mode, ThinkSetting } from '../src/shared/types';
 import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
@@ -26,9 +26,28 @@ describe('decideStepThinking (pure)', () => {
     expect(decideStepThinking(input('on'), { step: 1 }).maxTokens).toBeUndefined();
   });
 
+  it('soft reasoning budget per phase: deep 8192 on critical steps, lean 4096 on mechanical thinking steps, none when not thinking', () => {
+    expect(DEEP_REASONING_BUDGET).toBe(8192);
+    expect(LEAN_REASONING_BUDGET).toBe(4096);
+    for (const s of [{ step: 0 }, { step: 2, afterFailure: true }, { step: 2, afterCodeRead: true }, { step: 2, afterTruncation: true }]) {
+      expect(decideStepThinking(input('on'), s).reasoningBudget).toBe(8192);
+    }
+    expect(decideStepThinking(input('on', 'debug'), { step: 6 }).reasoningBudget).toBe(8192);
+    expect(decideStepThinking(input('auto', 'goal', { isAudit: true, goalCycle: 3 }), { step: 4 }).reasoningBudget).toBe(8192);
+    expect(decideStepThinking(input('on'), { step: 1 }).reasoningBudget).toBe(4096);
+    expect(decideStepThinking(input('on', 'goal', { goalCycle: 2 }), { step: 3 }).reasoningBudget).toBe(4096);
+    expect(decideStepThinking(input('auto'), { step: 1 }).reasoningBudget).toBeUndefined();
+    expect(decideStepThinking(input('off', 'debug'), { step: 0 }).reasoningBudget).toBeUndefined();
+  });
+
   it('auto: no thinking on mechanical steps, full thinking on critical ones', () => {
     expect(decideStepThinking(input('auto'), { step: 0 })).toEqual({ thinking: false, depth: 'lean', reason: 'lean' });
-    expect(decideStepThinking(input('auto'), { step: 1, afterFailure: true })).toEqual({ thinking: true, depth: 'deep', reason: 'error' });
+    expect(decideStepThinking(input('auto'), { step: 1, afterFailure: true })).toEqual({
+      thinking: true,
+      reasoningBudget: DEEP_REASONING_BUDGET,
+      depth: 'deep',
+      reason: 'error',
+    });
     expect(decideStepThinking(input('auto'), { step: 1, afterCodeRead: true })).toMatchObject({ thinking: true, reason: 'pre-edit' });
     // Long / complex request: deep at the start of the turn, then lean again.
     const complex = input('auto', 'code', { message: 'progetta il refactor dell’architettura' });
@@ -55,20 +74,14 @@ describe('decideStepThinking (pure)', () => {
         expect(decideStepThinking(t, { step: 0 }).thinking).toBe(decideThinking(t));
       }
     }
-    expect(getSampling(true)).toMatchObject({
-      temperature: 0.6,
-      top_p: 0.95,
-      top_k: 20,
-      dry_multiplier: 0.8,
-      dry_base: 1.75,
-      dry_allowed_length: 4,
-      dry_penalty_last_n: 4096,
-    });
+    expect(getSampling(true)).toEqual({ temperature: 0.6, top_p: 0.95, top_k: 20 });
+    expect(getSampling(false)).toEqual({ temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 });
     expect(buildSampling(true, 65536, 2000)).toMatchObject({
       top_p: 0.95,
       max_tokens: 65536 - 2000 - 256,
-      reasoning_budget_tokens: 12288,
+      reasoning_budget_tokens: 8192,
     });
+    expect(buildSampling(true, 65536, 2000, null, LEAN_REASONING_BUDGET).reasoning_budget_tokens).toBe(4096);
     expect(buildSampling(false, 65536, 2000).max_tokens).toBe(65536 - 2000 - 256);
     expect(buildSampling(false, 65536, 2000).reasoning_budget_tokens).toBeUndefined();
     expect(buildSampling(false, 65536, 2000, 700).max_tokens).toBe(700);
@@ -104,6 +117,9 @@ describe('agent-runner applies per-step thinking with free nCtx budget (mock on 
     // run_command (fails) -> write_file fixed.txt -> run_command (passes) -> final text
     expect(thinkingFlags(mock)).toEqual([true, true, true, true]);
     expect(mock.requests.every((r) => (r.max_tokens ?? 0) > 50_000)).toBe(true);
+    // turn start (deep) -> after the failure (deep) -> after write_file (lean) -> after the passing command (lean)
+    const budgets = (mock.requests as Array<MockLlama['requests'][number] & { reasoning_budget_tokens?: number }>).map((r) => r.reasoning_budget_tokens);
+    expect(budgets).toEqual([8192, 8192, 4096, 4096]);
     expect(h.runner.getState().thinkActive).toBe(true);
   });
 
@@ -115,11 +131,10 @@ describe('agent-runner applies per-step thinking with free nCtx budget (mock on 
     expect(thinkingFlags(mock)).toEqual([false, true, false, false]);
     expect(mock.requests.every((r) => (r.max_tokens ?? 0) > 50_000)).toBe(true);
     const wire = mock.requests as Array<MockLlama['requests'][number] & { dry_multiplier?: number; reasoning_budget_tokens?: number }>;
-    expect(wire[0].dry_multiplier).toBeUndefined();
+    expect(wire.every((r) => r.dry_multiplier === undefined && r.presence_penalty === undefined)).toBe(true);
     expect(wire[0].reasoning_budget_tokens).toBeUndefined();
-    expect(wire[1].dry_multiplier).toBe(0.8);
-    expect(wire[1].reasoning_budget_tokens).toBe(12288);
-    expect(wire[2].dry_multiplier).toBeUndefined();
+    expect(wire[0].temperature).toBe(0.3);
+    expect(wire[1].reasoning_budget_tokens).toBe(8192);
     expect(wire[2].reasoning_budget_tokens).toBeUndefined();
     expect(h.runner.getState().thinkActive).toBe(false);
   });

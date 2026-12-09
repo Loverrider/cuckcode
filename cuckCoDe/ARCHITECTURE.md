@@ -119,9 +119,12 @@ ogni 2.5 s (solo mentre la finestra è visibile); `null` se nvidia-smi manca. Pu
 - `POST {serverUrl}/v1/chat/completions`, `stream:true`, `stream_options:{include_usage:true}`, header `Authorization: Bearer local-qwen4`,
   `model` = alias da /props o `qwen4-35b-a3b-abliterated`, `tools` + `tool_choice:'auto'` (omessi in compattazione),
   `chat_template_kwargs:{ enable_thinking }`.
-- **Sampling** (`sampling.ts`): Thinking ON → `temperature 0.7, top_p 0.95, min_p 0.08, top_k 0, max_tokens 4096`;
-  Thinking OFF → `temperature 0.6, top_p 0.80, top_k 20, presence_penalty 1.15, max_tokens 3072`.
-  `max_tokens` = min(valore, nCtx − promptStimati − 256, ≥ 256).
+- **Sampling** (`sampling.ts`): Thinking ON → `temperature 0.6, top_p 0.95, top_k 20`; Thinking OFF (passi meccanici:
+  codice/edit/tool) → `temperature 0.3, top_p 0.85, top_k 20, min_p 0.05`. **Zero penalità sui logit** (niente
+  `presence_penalty`/`repeat_penalty`/DRY): su IQ2_S storpiano percorsi e macro C lunghe. `max_tokens` libero fino a
+  `nCtx − promptStimati − 256`. Budget soft del `<think>` per fase (`thinking.ts`): deep 8192 / lean 4096, inviato come
+  `reasoning_budget_tokens` + `thinking_budget_tokens` (+ messaggio); `start-server.ps1` usa `--reasoning-budget -1`
+  perché un valore CLI ≥ 0 sostituirebbe quello per-request (verifica: `node scripts/probe-reasoning-budget.mjs`).
 - Parsing SSE riga per riga: `delta.reasoning_content` → reasoning, `delta.content` → testo, `delta.tool_calls[]` accumulati per `index`.
   Se il testo contiene `<think>…</think>` inline lo sposta nel reasoning. `usage` e `timings` (predicted_per_second) dall'ultimo chunk.
 - Eventi delta verso UI throttled (~40 ms), `stats` tok/s live ogni 250 ms (chunk/sec), finale da `timings.predicted_per_second`.
@@ -200,6 +203,20 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
   (default `latest`; sessioni in `userData/sessions/<sha1(root)[:12]>/<nome>.json` con messaggi LLM + UiMessage + stato), `/stop`.
   Comando sconosciuto → notice warn. Input mentre `running` → notice "L'agente è occupato…" (eccetto /stop).
 - Eventi: ogni cambiamento di stato → `{type:'state'}`; messaggi via add/update/delta; `messages:reset` su clear/resume.
+
+### 3.9 Fresh-Eyes Auditor e Anti-Stub Gate (`auditor.ts`)
+- **Scanner segnaposto** (`scanForStubs`, deterministico): sui file di codice di produzione toccati (no test/doc/vendor)
+  rileva `TODO`/`FIXME`/`XXX`/`PLACEHOLDER`/`NOT_IMPLEMENTED` nei commenti, codice omesso (`// ...`, «rest of
+  implementation»), `throw … not implemented`, `NotImplementedException`, `unimplemented!()`. Le righe già presenti prima
+  della prima modifica (snapshot `editBaseline`) non vengono segnalate. Blocca la chiusura di un turno di coding (e di un
+  turno /goal con `GOAL_COMPLETE`) con `file:riga` esatti (max 2 solleciti per turno).
+- **Revisore Fresh-Eyes** (`runFreshEyesAudit`): sotto-agente in SOLA LETTURA (`read_file`, `search_files`, `list_dir`,
+  `git_diff`, `git_status`; max 7 passi, thinking sempre attivo) con contesto pulito: vede solo obiettivo, file modificati
+  + diff (snapshot vs disco, anche fuori da git), esito reale degli ultimi build/test e hit dello scanner. Gira dopo che
+  l'auto-audit /goal conclude con `GOAL_COMPLETE`: problemi CRITICO/ALTO (o segnaposto) → `GOAL_COMPLETE` rifiutato, report
+  compatto iniettato al coder, fix + verifica, nuovo audit; max 2 round per goal. Errori del revisore non bloccano il goal.
+  Disattivabile con `settings.goalFreshEyesAudit`. Card UI `fresh_eyes_audit`.
+- In /goal la soglia di auto-compattazione effettiva è `min(compactThreshold, 0.62)`.
 
 ## 4. Renderer (`src/renderer`) — linguaggio visivo Apple HIG
 
