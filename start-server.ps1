@@ -3,6 +3,8 @@
   [int]$CtxSize = 65536,
   [int]$Threads = 8,
   [int]$NCpuMoe = -1,
+  [int]$ReasoningBudget = 12288,
+  [string]$ReasoningBudgetMessage = "I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.",
   [switch]$NoMtp
 )
 
@@ -29,7 +31,8 @@ Write-Host "==============================================================" -For
 Write-Host "  Modello:  $ModelPath"
 Write-Host "  Engram:   $PlePath (NVMe mmap + lazy-mode on)"
 Write-Host "  API/UI:   http://127.0.0.1:$Port"
-Write-Host "  Context:  $CtxSize | Threads: $Threads | MTP: $(-not $NoMtp)"
+$BudgetLabel = if ($ReasoningBudget -gt 0) { "$ReasoningBudget tok" } elseif ($ReasoningBudget -eq 0) { "0 (off)" } else { "unrestricted" }
+Write-Host "  Context:  $CtxSize | Threads: $Threads | MTP: $(-not $NoMtp) | Think budget: $BudgetLabel"
 Write-Host "==============================================================" -ForegroundColor Cyan
 
 $argsList = @(
@@ -48,8 +51,13 @@ $argsList = @(
   "-t", "$Threads",
   "-b", "2048",
   "-ub", "512",
-  "--jinja"
+  "--jinja",
+  "--reasoning-budget", "$ReasoningBudget"
 )
+
+if ($ReasoningBudget -gt 0 -and -not [string]::IsNullOrWhiteSpace($ReasoningBudgetMessage)) {
+  $argsList += @("--reasoning-budget-message", $ReasoningBudgetMessage)
+}
 
 if ($NCpuMoe -ge 0) {
   $argsList += @("-ngl", "99", "--fit", "off", "-ot", "per_layer_token_embd=CPU", "--n-cpu-moe", "$NCpuMoe")

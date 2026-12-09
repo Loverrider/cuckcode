@@ -186,6 +186,7 @@
 }
 .pop-fixed {
   position: fixed;
+  z-index: 80;
 }
 .pop-top-start {
   bottom: calc(100% + 6px);

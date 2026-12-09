@@ -18,4 +18,6 @@ export interface ChatMessage {
    * matches what was generated). Stripped when the next user turn starts and during compaction.
    */
   reasoning_content?: string;
+  /** Internal link to the originating UserMessage.id in the UI (stripped before sending over HTTP). */
+  uiId?: string;
 }

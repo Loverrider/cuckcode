@@ -94,6 +94,7 @@ const api = {
     approvePlan: () => invoke('agent', 'approvePlan'),
     compact: () => invoke('agent', 'compact'),
     clear: () => invoke('agent', 'clear'),
+    undoPrompt: (messageId) => invoke('agent', 'undoPrompt', messageId),
     save: (name) => invoke('agent', 'save', name),
     resume: (name) => invoke('agent', 'resume', name),
     listSessions: () => invoke('agent', 'listSessions'),

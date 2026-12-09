@@ -1,6 +1,5 @@
 // Adaptive thinking decision (per turn and per step) + inline <think> / <tool_call> stream splitting (pure).
 import type { Mode, ThinkSetting } from '../../shared/types';
-import { THINK_BUDGET } from './sampling';
 
 const COMPLEXITY_RE = /architettur|refactor|progett|perch[eé]|\brace\b|deadlock|ottimizz|algoritm|sicurezz|migrazion/i;
 export const LONG_MESSAGE_CHARS = 600;
@@ -52,8 +51,8 @@ export type StepReason = 'off' | 'lean' | 'mode' | 'audit' | 'error' | 'pre-edit
 
 export interface StepThinking {
   thinking: boolean;
-  /** max_tokens budget for this step (still clamped to the free context window by buildSampling). */
-  maxTokens: number;
+  /** Optional explicit max_tokens cap; undefined lets the step use the full free context window (`nCtx`). */
+  maxTokens?: number;
   depth: StepDepth;
   reason: StepReason;
 }
@@ -70,16 +69,17 @@ function deepReason(input: ThinkInput, s: StepSignals): StepReason | null {
 
 /**
  * Phase-adaptive thinking for ONE generation step. `off` never thinks. Critical steps (turn start, debug/plan/boost,
- * /goal audit, right after an error, after reading code before editing, after a truncation) get full deep thinking;
- * mechanical steps (exploration, verification after an edit) get a lean budget: capped thinking with `on`, no
- * thinking at all with `auto`.
+ * /goal audit, right after an error, after reading code before editing, after a truncation) get deep thinking;
+ * mechanical steps stay lean (`thinking: true` with `on`, `thinking: false` with `auto`).
+ * No artificial per-step max_tokens cap is applied: generation can use the full free `nCtx` window while the
+ * streaming loop guard aborts genuine repetitive loops.
  */
 export function decideStepThinking(input: ThinkInput, s: StepSignals): StepThinking {
-  if (input.think === 'off') return { thinking: false, maxTokens: THINK_BUDGET.nonThinking, depth: 'lean', reason: 'off' };
+  if (input.think === 'off') return { thinking: false, depth: 'lean', reason: 'off' };
   const reason = deepReason(input, s);
-  if (reason) return { thinking: true, maxTokens: THINK_BUDGET.deep, depth: 'deep', reason };
-  if (input.think === 'on') return { thinking: true, maxTokens: THINK_BUDGET.lean, depth: 'lean', reason: 'lean' };
-  return { thinking: false, maxTokens: THINK_BUDGET.nonThinking, depth: 'lean', reason: 'lean' };
+  if (reason) return { thinking: true, depth: 'deep', reason };
+  if (input.think === 'on') return { thinking: true, depth: 'lean', reason: 'lean' };
+  return { thinking: false, depth: 'lean', reason: 'lean' };
 }
 
 // ---------------------------------------------------------------- stream splitter

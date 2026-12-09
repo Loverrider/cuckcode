@@ -4,6 +4,7 @@ import { stripReasoning } from './context';
 import { isLoopbackUrl } from './security';
 import { buildSampling } from './sampling';
 import type { ToolSchema } from './tools';
+import { StreamLoopGuard, type LoopChannel } from './stream-loop-guard';
 import { StreamSplitter } from './thinking';
 
 export const DEFAULT_MODEL = 'qwen4-35b-a3b-abliterated';
@@ -11,12 +12,22 @@ const DELTA_THROTTLE_MS = 40;
 const STATS_INTERVAL_MS = 250;
 /** HTTP statuses after which a request carrying `reasoning_content` is retried once without it. */
 const REASONING_RETRY_STATUS: ReadonlySet<number> = new Set([400, 422, 500]);
+/** HTTP statuses after which rejected llama-server extension fields (DRY / reasoning budget) are stripped once. */
+const EXTENSION_REJECT_STATUS: ReadonlySet<number> = new Set([400, 422]);
+const BUDGET_ERROR_RE = /reasoning_budget|thinking_budget/i;
+const DRY_ERROR_RE = /\bdry_(?:multiplier|base|allowed_length|penalty_last_n|sequence_breakers)\b/i;
 /** Servers (normalized base URL) that rejected `reasoning_content` in input messages: it is stripped for them. */
 const reasoningRejected = new Set<string>();
+/** Servers that rejected per-request `reasoning_budget_tokens` / `reasoning_budget_message`. */
+const budgetRejected = new Set<string>();
+/** Servers that rejected per-request `dry_*` sampling parameters. */
+const dryRejected = new Set<string>();
 
-/** Test hook: forget which servers rejected native `reasoning_content`. */
+/** Test hook: forget which servers rejected native `reasoning_content`, reasoning budget, or DRY fields. */
 export function resetReasoningSupport(): void {
   reasoningRejected.clear();
+  budgetRejected.clear();
+  dryRejected.clear();
 }
 
 function hasReasoningContent(m: ChatMessage): boolean {
@@ -46,6 +57,8 @@ export interface StreamParams {
   /** Estimated prompt tokens, used to clamp max_tokens. */
   promptTokens: number;
   maxTokens?: number;
+  /** Optional override for llama-server soft thinking budget (-1 disables, 0 ends immediately). */
+  reasoningBudget?: number | null;
   signal?: AbortSignal;
   /** Visible deltas (inline <think> moved to reasoning, <tool_call> blocks hidden), throttled ~40 ms. */
   onDelta?: (d: { text?: string; reasoning?: string }) => void;
@@ -63,6 +76,8 @@ export interface StreamResult {
   timings: { predicted_per_second?: number; predicted_n?: number } | null;
   tokPerSec: number;
   finishReason: string | null;
+  /** Non-null when StreamLoopGuard aborted a genuine repetitive loop mid-stream (finishReason === 'loop'). */
+  loopChannel: LoopChannel | null;
 }
 
 interface SseChunk {
@@ -86,7 +101,7 @@ function abortError(): Error {
 
 export async function streamChat(p: StreamParams): Promise<StreamResult> {
   if (!isLoopbackUrl(p.baseUrl)) throw new Error('URL del server non consentito: solo loopback (127.0.0.1, localhost, [::1]).');
-  const sampling = buildSampling(p.thinking, p.nCtx, p.promptTokens, p.maxTokens);
+  const sampling = buildSampling(p.thinking, p.nCtx, p.promptTokens, p.maxTokens, p.reasoningBudget);
   const baseKey = p.baseUrl.replace(/\/+$/, '');
   const body: Record<string, unknown> = {
     model: p.model || DEFAULT_MODEL,
@@ -101,13 +116,31 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   };
   if (sampling.min_p !== undefined) body.min_p = sampling.min_p;
   if (sampling.presence_penalty !== undefined) body.presence_penalty = sampling.presence_penalty;
+  if (sampling.repeat_penalty !== undefined) body.repeat_penalty = sampling.repeat_penalty;
+  const sentDry = sampling.dry_multiplier !== undefined && !dryRejected.has(baseKey);
+  if (sentDry) {
+    body.dry_multiplier = sampling.dry_multiplier;
+    if (sampling.dry_base !== undefined) body.dry_base = sampling.dry_base;
+    if (sampling.dry_allowed_length !== undefined) body.dry_allowed_length = sampling.dry_allowed_length;
+    if (sampling.dry_penalty_last_n !== undefined) body.dry_penalty_last_n = sampling.dry_penalty_last_n;
+  }
+  const sentBudget = sampling.reasoning_budget_tokens !== undefined && !budgetRejected.has(baseKey);
+  if (sentBudget) {
+    body.reasoning_budget_tokens = sampling.reasoning_budget_tokens;
+    if (sampling.reasoning_budget_message !== undefined) body.reasoning_budget_message = sampling.reasoning_budget_message;
+  }
   if (p.tools && p.tools.length > 0) {
     body.tools = p.tools;
     body.tool_choice = 'auto';
   }
 
+  const stripWireMeta = (messages: readonly ChatMessage[]): ChatMessage[] =>
+    messages.some((m) => m.uiId !== undefined)
+      ? messages.map(({ uiId: _uiId, ...rest }) => rest)
+      : (messages as ChatMessage[]);
+
   const send = async (messages: ChatMessage[]): Promise<Response> => {
-    body.messages = messages;
+    body.messages = stripWireMeta(messages);
     try {
       return await fetch(`${baseKey}/v1/chat/completions`, {
         method: 'POST',
@@ -122,16 +155,50 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   };
   // Interleaved thinking: reasoning_content travels natively (llama-server --jinja feeds it to the chat template).
   const nativeReasoning = p.messages.some(hasReasoningContent);
-  let res = await send(nativeReasoning && reasoningRejected.has(baseKey) ? stripReasoning(p.messages) : p.messages);
+  const initialMessages = nativeReasoning && reasoningRejected.has(baseKey) ? stripReasoning(p.messages) : p.messages;
+  let res = await send(initialMessages);
+  let consumedError: string | null = null;
+  let strippedBudget = false;
+  let strippedDry = false;
+  if (!res.ok && (sentBudget || sentDry) && EXTENSION_REJECT_STATUS.has(res.status)) {
+    consumedError = await res.text().catch(() => '');
+    const rejectBudget = sentBudget && BUDGET_ERROR_RE.test(consumedError);
+    const rejectDry = sentDry && DRY_ERROR_RE.test(consumedError);
+    if (rejectBudget || rejectDry) {
+      if (rejectBudget) {
+        delete body.reasoning_budget_tokens;
+        delete body.reasoning_budget_message;
+        strippedBudget = true;
+      }
+      if (rejectDry) {
+        delete body.dry_multiplier;
+        delete body.dry_base;
+        delete body.dry_allowed_length;
+        delete body.dry_penalty_last_n;
+        strippedDry = true;
+      }
+      res = await send(initialMessages);
+      consumedError = null;
+      if (res.ok) {
+        if (strippedBudget) budgetRejected.add(baseKey);
+        if (strippedDry) dryRejected.add(baseKey);
+      }
+    }
+  }
   if (!res.ok && nativeReasoning && !reasoningRejected.has(baseKey) && REASONING_RETRY_STATUS.has(res.status)) {
     // Safe fallback for servers/templates that refuse reasoning_content in input messages: resend once without it
     // (the pre-interleaving behaviour) and remember the server only if that really fixes the request.
-    await res.body?.cancel().catch(() => undefined);
+    if (consumedError === null) await res.body?.cancel().catch(() => undefined);
     res = await send(stripReasoning(p.messages));
-    if (res.ok) reasoningRejected.add(baseKey);
+    consumedError = null;
+    if (res.ok) {
+      reasoningRejected.add(baseKey);
+      if (strippedBudget) budgetRejected.add(baseKey);
+      if (strippedDry) dryRejected.add(baseKey);
+    }
   }
   if (!res.ok) {
-    const detail = (await res.text().catch(() => '')).slice(0, 400);
+    const detail = (consumedError ?? (await res.text().catch(() => ''))).slice(0, 400);
     if (res.status === 503) throw new Error('Qwen4 sta ancora caricando il modello (HTTP 503). Riprova tra poco.');
     throw new Error(`Errore HTTP ${res.status} dal server Qwen4: ${detail}`);
   }
@@ -149,6 +216,7 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   p.signal?.addEventListener('abort', onAbort, { once: true });
   const decoder = new TextDecoder('utf-8');
   const splitter = new StreamSplitter(true);
+  const loopGuard = new StreamLoopGuard();
   const calls = new Map<number, WireToolCall>();
   let buffer = '';
   let content = '';
@@ -156,6 +224,7 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   let usage: Usage | null = null;
   let timings: StreamResult['timings'] = null;
   let finishReason: string | null = null;
+  let loopChannel: LoopChannel | null = null;
   let chunkCount = 0;
   let firstTokenAt = 0;
   let pendingText = '';
@@ -211,11 +280,21 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
     if (choice.finish_reason) finishReason = choice.finish_reason;
     const delta = choice.delta;
     if (!delta) return;
+    const checkLoop = (channel: LoopChannel, chunk: string) => {
+      if (!chunk || loopChannel) return;
+      const hit = loopGuard.push(channel, chunk);
+      if (hit) {
+        loopChannel = hit.channel;
+        finishReason = 'loop';
+        void reader.cancel().catch(() => undefined);
+      }
+    };
     if (delta.reasoning_content) {
       if (!firstTokenAt) firstTokenAt = Date.now();
       chunkCount++;
       reasoning += delta.reasoning_content;
       queue('', delta.reasoning_content);
+      checkLoop('reasoning', delta.reasoning_content);
     }
     if (delta.content) {
       if (!firstTokenAt) firstTokenAt = Date.now();
@@ -223,6 +302,8 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
       content += delta.content;
       const s = splitter.push(delta.content);
       queue(s.text, s.reasoning);
+      if (s.reasoning) checkLoop('reasoning', s.reasoning);
+      if (s.text) checkLoop('content', s.text);
     }
     if (Array.isArray(delta.tool_calls)) {
       if (!firstTokenAt) firstTokenAt = Date.now();
@@ -238,6 +319,7 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
         if (tc.function?.arguments) {
           entry.function.arguments += tc.function.arguments;
           chunkCount++;
+          checkLoop('tool_calls', tc.function.arguments);
         }
       }
     }
@@ -247,6 +329,7 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   try {
     for (;;) {
       if (p.signal?.aborted) throw abortError();
+      if (loopChannel) break;
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -255,16 +338,20 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
         const line = buffer.slice(0, nl);
         buffer = buffer.slice(nl + 1);
         handleLine(line);
+        if (loopChannel) break;
       }
+      if (loopChannel) break;
     }
     if (p.signal?.aborted) throw abortError();
-    buffer += decoder.decode();
-    if (buffer.trim()) handleLine(buffer);
+    if (!loopChannel) {
+      buffer += decoder.decode();
+      if (buffer.trim()) handleLine(buffer);
+    }
     const tail = splitter.flush();
     queue(tail.text, tail.reasoning);
   } catch (err) {
     if (p.signal?.aborted || (err as Error).name === 'AbortError') throw abortError();
-    throw new LlmConnectionError(p.baseUrl);
+    if (!loopChannel) throw new LlmConnectionError(p.baseUrl);
   } finally {
     p.signal?.removeEventListener('abort', onAbort);
     if (p.signal?.aborted) {
@@ -300,5 +387,6 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
     timings: t,
     tokPerSec,
     finishReason,
+    loopChannel,
   };
 }

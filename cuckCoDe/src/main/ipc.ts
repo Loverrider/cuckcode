@@ -186,6 +186,7 @@ export function registerIpc(d: IpcDeps): void {
     void d.agent.compactNow();
   });
   handle('agent:clear', () => d.agent.clear());
+  handle('agent:undoPrompt', (id) => d.agent.undoPrompt(vStr(id, 'messageId', 100)));
   handle('agent:save', (name) => d.agent.save(name === undefined || name === '' ? undefined : vStr(name, 'name', 64)));
   handle('agent:resume', (name) => d.agent.resume(name === undefined || name === '' ? undefined : vStr(name, 'name', 64)));
   handle('agent:listSessions', () => d.agent.listSessions());

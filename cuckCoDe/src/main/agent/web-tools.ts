@@ -254,30 +254,406 @@ function unwrapDdgUrl(href: string): string {
   const full = decoded.startsWith('//') ? `https:${decoded}` : decoded;
   try {
     const u = new URL(full, 'https://duckduckgo.com');
-    const uddg = u.searchParams.get('uddg');
-    if (uddg && /^https?:\/\//i.test(uddg)) return uddg;
+    const host = u.hostname.toLowerCase();
+    if (host.endsWith('duckduckgo.com')) {
+      if (u.pathname.startsWith('/y.js') || u.searchParams.has('ad_domain') || u.searchParams.has('ad_provider')) {
+        return '';
+      }
+      const uddg = u.searchParams.get('uddg');
+      if (uddg && /^https?:\/\//i.test(uddg)) return uddg;
+      return '';
+    }
     return /^https?:\/\//i.test(u.toString()) ? u.toString() : '';
   } catch {
     return '';
   }
 }
 
+const AD_OR_TRACKING_HOST_RE =
+  /(?:^|\.)(?:googleadservices\.com|doubleclick\.net|adservice\.google\.|googlesyndication\.com|taboola\.com|outbrain\.com|click\.linksynergy\.com|adnxs\.com|adsrvr\.org)$/i;
+
+/** Returns true if a search result URL is an ad/click-tracker redirect or structurally invalid. */
+export function isAdOrTrackingUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed || /[\s\r\n]/.test(trimmed)) return true;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return true;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname.toLowerCase();
+  if (AD_OR_TRACKING_HOST_RE.test(host)) return true;
+  if (host.endsWith('duckduckgo.com') && (path.startsWith('/y.js') || path.startsWith('/l/'))) return true;
+  if (host.endsWith('bing.com') && (path.startsWith('/aclick') || path.startsWith('/ck/a'))) return true;
+  if (u.searchParams.has('ad_domain') || u.searchParams.has('ad_provider')) return true;
+  return false;
+}
+
+/** Detects search-engine bot-block / CAPTCHA challenge pages so we fall back cleanly instead of returning empty/garbage text. */
+export function isSearchChallengePage(html: string, status?: number): boolean {
+  if (status === 202 || status === 403 || status === 429) return true;
+  const s = String(html ?? '');
+  if (!s) return false;
+  return (
+    /class=["'][^"']*anomaly-modal/i.test(s) ||
+    /id=["']challenge-form["']/i.test(s) ||
+    /bots use duckduckgo too/i.test(s) ||
+    /please complete the following challenge/i.test(s) ||
+    /unusual traffic from your computer/i.test(s)
+  );
+}
+
+function extractAnchorLink(html: string): { href: string; title: string } | null {
+  const aRx = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = aRx.exec(html)) !== null) {
+    const attrs = m[1];
+    if (!/\bclass=["'][^"']*\bresult__a\b[^"']*["']/i.test(attrs)) continue;
+    const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(attrs);
+    if (!hrefMatch) continue;
+    return { href: hrefMatch[1], title: cleanInline(m[2]) };
+  }
+  return null;
+}
+
+function extractFirstSnippet(html: string): string {
+  const sm = /class=["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(html);
+  return sm ? cleanInline(sm[1]).slice(0, 320) : '';
+}
+
 export function parseDuckDuckGoHtml(html: string, limit = 8): WebSearchResultItem[] {
+  if (!html || isSearchChallengePage(html)) return [];
   const items: WebSearchResultItem[] = [];
-  const linkRx = /<a\b[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  const snippetRx = /class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
-  const snippets: string[] = [];
-  let sm: RegExpExecArray | null;
-  while ((sm = snippetRx.exec(html)) !== null) snippets.push(cleanInline(sm[1]).slice(0, 280));
-  let lm: RegExpExecArray | null;
-  let idx = 0;
-  while ((lm = linkRx.exec(html)) !== null && items.length < limit) {
-    const url = unwrapDdgUrl(lm[1]);
-    const title = cleanInline(lm[2]);
-    if (url && title) items.push({ title, url, snippet: snippets[idx] ?? '' });
-    idx++;
+
+  // Prefer structured per-result blocks so ads are skipped cleanly and snippets never drift out of alignment.
+  const blockStartRx = /<div\b[^>]*class=["'][^"']*\bresult\b[^"']*["'][^>]*>/gi;
+  const starts: Array<{ index: number; openTag: string }> = [];
+  let bm: RegExpExecArray | null;
+  while ((bm = blockStartRx.exec(html)) !== null) {
+    starts.push({ index: bm.index, openTag: bm[0] });
+  }
+
+  if (starts.length > 0) {
+    for (let i = 0; i < starts.length && items.length < limit; i++) {
+      const start = starts[i].index;
+      const end = i + 1 < starts.length ? starts[i + 1].index : html.length;
+      const block = html.slice(start, end);
+      const openTag = starts[i].openTag;
+      if (/\bresult--ad\b|\bbadge--ad\b/i.test(openTag) || /\bbadge--ad\b|ad_domain=|ad_provider=/i.test(block)) {
+        continue;
+      }
+      const anchor = extractAnchorLink(block);
+      if (!anchor) continue;
+      const url = unwrapDdgUrl(anchor.href);
+      if (!url || isAdOrTrackingUrl(url) || !anchor.title) continue;
+      items.push({ title: anchor.title, url, snippet: extractFirstSnippet(block) });
+    }
+    return items;
+  }
+
+  // Fragment fallback (e.g. minimal HTML without <div class="result"> wrappers): pair each result__a with the snippet before the next result__a.
+  const aRx = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const anchors: Array<{ end: number; start: number; href: string; title: string }> = [];
+  let am: RegExpExecArray | null;
+  while ((am = aRx.exec(html)) !== null) {
+    const attrs = am[1];
+    if (!/\bclass=["'][^"']*\bresult__a\b[^"']*["']/i.test(attrs)) continue;
+    const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(attrs);
+    if (!hrefMatch) continue;
+    anchors.push({
+      start: am.index,
+      end: am.index + am[0].length,
+      href: hrefMatch[1],
+      title: cleanInline(am[2]),
+    });
+  }
+
+  for (let i = 0; i < anchors.length && items.length < limit; i++) {
+    const cur = anchors[i];
+    const url = unwrapDdgUrl(cur.href);
+    if (!url || isAdOrTrackingUrl(url) || !cur.title) continue;
+    const nextStart = i + 1 < anchors.length ? anchors[i + 1].start : html.length;
+    const snippet = extractFirstSnippet(html.slice(cur.end, nextStart));
+    items.push({ title: cur.title, url, snippet });
   }
   return items;
+}
+
+// ---------------------------------------------------------------- query tightening, relevance scoring & ranking
+const SEARCH_STOPWORDS = new Set([
+  // English
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'do', 'does', 'for', 'from', 'how', 'in', 'into', 'is',
+  'it', 'its', 'of', 'on', 'or', 'that', 'the', 'their', 'this', 'to', 'using', 'was', 'were', 'what', 'when',
+  'where', 'which', 'who', 'why', 'will', 'with', 'your',
+  // Italian
+  'al', 'alla', 'alle', 'allo', 'che', 'chi', 'come', 'con', 'cosa', 'cui', 'da', 'dal', 'dalla', 'dalle', 'degli',
+  'dei', 'del', 'della', 'delle', 'dello', 'di', 'dove', 'essere', 'fare', 'fra', 'gli', 'il', 'in', 'la', 'le',
+  'lo', 'ma', 'nei', 'nel', 'nella', 'nelle', 'non', 'per', 'piu', 'puo', 'quale', 'quando', 'questo', 'questa',
+  'sono', 'su', 'sul', 'sulla', 'sulle', 'tra', 'un', 'una', 'uno',
+]);
+
+const GENERIC_QUERY_FILLERS = new Set([
+  'spec', 'specification', 'guide', 'tutorial', 'example', 'examples', 'docs', 'documentation', 'reference',
+  'raw', 'parse', 'parsing', 'structure', 'structures', 'signature', 'number', 'numbers', 'info', 'information',
+  'details', 'detail', 'overview', 'help', 'question', 'error', 'issue', 'fix',
+]);
+
+const AUTHORITATIVE_TECH_DOMAINS = [
+  'learn.microsoft.com',
+  'docs.microsoft.com',
+  'dmtf.org',
+  'developer.mozilla.org',
+  'docs.python.org',
+  'nodejs.org',
+  'typescriptlang.org',
+  'electronjs.org',
+  'vitest.dev',
+  'rust-lang.org',
+  'pkg.go.dev',
+  'kernel.org',
+  'man7.org',
+  'ietf.org',
+  'w3.org',
+  'unicode.org',
+  'cppreference.com',
+  'wiki.osdev.org',
+  'doc.coreboot.org',
+  'docs.github.com',
+  'github.com',
+  'stackoverflow.com',
+  'superuser.com',
+  'serverfault.com',
+  'wikipedia.org',
+  'npmjs.com',
+  'pypi.org',
+  'crates.io',
+];
+
+const LOW_SIGNAL_DOMAINS = [
+  'pinterest.com',
+  'pinterest.it',
+  'wikihow.com',
+  'wikihow.it',
+  'quora.com',
+  'softonic.com',
+  'slideshare.net',
+  'scribd.com',
+  'xhamster.com',
+  'pornhub.com',
+  'xvideos.com',
+];
+
+interface QueryToken {
+  raw: string;
+  lower: string;
+  isAnchor: boolean;
+  priority: number;
+  index: number;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function analyzeQueryTokens(query: string): QueryToken[] {
+  const rawParts = String(query ?? '')
+    .trim()
+    .split(/[^\p{L}\p{N}_+#.-]+/u)
+    .map((p) => p.replace(/^[.-]+|[.-]+$/g, ''))
+    .filter(Boolean);
+
+  const hasLowercaseWord = rawParts.some((w) => /[a-z]/.test(w));
+  const seen = new Set<string>();
+  const tokens: QueryToken[] = [];
+
+  for (let i = 0; i < rawParts.length; i++) {
+    const raw = rawParts[i];
+    const lower = raw.toLowerCase();
+    if (seen.has(lower)) continue;
+    if (SEARCH_STOPWORDS.has(lower)) continue;
+    // Skip lone single characters (like trailing "C" or "1") as primary relevance tokens; keep C++/C#/v2/etc.
+    if (lower.length < 2 && !/^[cC]$/.test(raw)) continue;
+    if (lower.length < 2) continue;
+
+    seen.add(lower);
+    const isCamel = /[a-z][A-Z]/.test(raw);
+    const isSnake = /[a-z0-9]_[a-z0-9]/i.test(raw);
+    const isHeaderOrFile = /\.[a-z0-9]{1,4}$/i.test(raw) && raw.length >= 4;
+    const isAcronym = hasLowercaseWord && /^[A-Z][A-Z0-9]{2,}$/.test(raw);
+    const isAnchor = isCamel || isSnake || isHeaderOrFile || (isAcronym && raw.length >= 4);
+
+    let priority = 2;
+    if (isCamel || isSnake || isHeaderOrFile) priority = 4;
+    else if (isAcronym) priority = 3;
+    else if (GENERIC_QUERY_FILLERS.has(lower) || /^\d+$/.test(lower)) priority = 1;
+
+    tokens.push({ raw, lower, isAnchor, priority, index: i });
+  }
+
+  if (tokens.length === 0) {
+    for (let i = 0; i < rawParts.length; i++) {
+      const raw = rawParts[i];
+      const lower = raw.toLowerCase();
+      if (lower.length >= 2 && !seen.has(lower)) {
+        seen.add(lower);
+        tokens.push({ raw, lower, isAnchor: false, priority: 2, index: i });
+      }
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Compacts overly long / keyword-stuffed queries (e.g. 10-15 words) down to the highest-signal unique terms
+ * while preserving CamelCase API names, acronyms, and original token order.
+ */
+export function tightenSearchQuery(query: string, maxTerms = 6): string {
+  const clean = String(query ?? '').trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+  const rawWords = clean.split(' ');
+  const tokens = analyzeQueryTokens(clean);
+  if (rawWords.length <= maxTerms + 1 && tokens.length <= maxTerms) return clean;
+  if (tokens.length === 0) return clean;
+
+  const picked = [...tokens]
+    .sort((a, b) => b.priority - a.priority || a.index - b.index)
+    .slice(0, Math.max(3, maxTerms))
+    .sort((a, b) => a.index - b.index);
+
+  return picked.map((t) => t.raw).join(' ');
+}
+
+function tokenMatchesText(token: string, haystack: string): boolean {
+  if (!haystack) return false;
+  if (token.length <= 2) {
+    const rx = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(token)}(?:$|[^\\p{L}\\p{N}])`, 'u');
+    return rx.test(haystack);
+  }
+  if (haystack.includes(token)) return true;
+  // Allow morphological prefix matching for longer non-symbol words (e.g., "structures" <-> "structure")
+  if (token.length >= 7 && /^[a-z]+$/.test(token)) {
+    const stem = token.slice(0, 6);
+    const rx = new RegExp(`(?:^|[^a-z])${escapeRegExp(stem)}`, 'i');
+    return rx.test(haystack);
+  }
+  return false;
+}
+
+function matchesDomainList(hostname: string, list: readonly string[]): boolean {
+  return list.some((d) => hostname === d || hostname.endsWith(`.${d}`));
+}
+
+/**
+ * Scores how relevant a search result is to `query`.
+ * Returns 0 for poisoned/decoy/off-topic results (zero query overlap or missing required technical anchors).
+ */
+export function scoreSearchResult(item: WebSearchResultItem, query: string): number {
+  if (!item || !item.url || isAdOrTrackingUrl(item.url)) return 0;
+  const tokens = analyzeQueryTokens(query);
+  if (tokens.length === 0) return item.title ? 1 : 0;
+
+  const title = item.title.toLowerCase();
+  let urlText = item.url.toLowerCase();
+  let hostname = '';
+  try {
+    const u = new URL(item.url);
+    hostname = u.hostname.toLowerCase().replace(/^www\./, '');
+    urlText = `${hostname}${decodeURIComponent(u.pathname + u.search).toLowerCase()}`;
+  } catch {
+    return 0;
+  }
+  const snippet = item.snippet.toLowerCase();
+
+  let score = 0;
+  let matchedCount = 0;
+  let matchedStrong = 0;
+  const anchors = tokens.filter((t) => t.isAnchor);
+  let matchedAnchors = 0;
+
+  for (const t of tokens) {
+    const inTitle = tokenMatchesText(t.lower, title);
+    const inUrl = tokenMatchesText(t.lower, urlText);
+    const inSnippet = tokenMatchesText(t.lower, snippet);
+    if (!inTitle && !inUrl && !inSnippet) continue;
+
+    matchedCount++;
+    if (t.isAnchor) matchedAnchors++;
+    if (inTitle || inUrl) matchedStrong++;
+
+    const w = t.isAnchor ? 2.5 : t.priority >= 3 ? 1.8 : t.lower.length >= 5 ? 1.2 : 1.0;
+    if (inTitle) score += 3.0 * w;
+    if (inUrl) score += 2.0 * w;
+    if (inSnippet) score += 1.5 * w;
+  }
+
+  // Gate 1: zero token overlap -> poisoned/unrelated noise
+  if (matchedCount === 0) return 0;
+
+  // Gate 2: if query specifies concrete technical anchors (e.g. GetSystemFirmwareTable, SMBIOS, RSMB),
+  // reject items that match NONE of them unless they match at least half of all query tokens (>= 2).
+  if (anchors.length > 0 && matchedAnchors === 0) {
+    const coverage = matchedCount / tokens.length;
+    if (matchedCount < 2 || coverage < 0.5) return 0;
+  }
+
+  // Gate 3: for longer non-anchor queries, require at least 2 matched tokens or a title/URL hit on a long specific token.
+  if (anchors.length === 0 && tokens.length >= 4 && matchedCount < 2 && matchedStrong === 0) {
+    return 0;
+  }
+
+  // Domain quality adjustments (only applied after relevance gates pass)
+  if (matchesDomainList(hostname, AUTHORITATIVE_TECH_DOMAINS)) {
+    score = score * 1.25 + 2.0;
+  } else if (matchesDomainList(hostname, LOW_SIGNAL_DOMAINS)) {
+    score = Math.max(0, score * 0.7 - 2.5);
+  }
+
+  return score > 0 ? Number(score.toFixed(2)) : 0;
+}
+
+function canonicalResultKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname.replace(/\/+$/, '') || '/';
+    const kept = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (/^(?:utm_|fbclid|gclid|msclkid|mc_cid|mc_eid|ref_src)/i.test(k)) continue;
+      kept.append(k, v);
+    }
+    const qs = kept.toString();
+    return `${host}${path}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
+}
+
+/** Filters ads/noise/irrelevant results, deduplicates by canonical URL, and ranks by relevance score. */
+export function filterAndRankResults(
+  items: readonly WebSearchResultItem[],
+  query: string,
+  limit: number,
+): WebSearchResultItem[] {
+  const bestByKey = new Map<string, { item: WebSearchResultItem; score: number; order: number }>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const score = scoreSearchResult(item, query);
+    if (score <= 0) continue;
+    const key = canonicalResultKey(item.url);
+    const prev = bestByKey.get(key);
+    if (!prev || score > prev.score || (score === prev.score && item.snippet.length > prev.item.snippet.length)) {
+      bestByKey.set(key, { item, score, order: prev ? prev.order : i });
+    }
+  }
+
+  return [...bestByKey.values()]
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, limit)
+    .map((entry) => entry.item);
 }
 
 // ---------------------------------------------------------------- bounded fetch helpers
@@ -334,11 +710,125 @@ function isMockEnabled(deps?: WebToolDeps): boolean {
   return deps?.mock === true || (deps?.mock === undefined && process.env.CUCK_WEB_MOCK === '1');
 }
 
+// ---------------------------------------------------------------- search backend helpers
+async function fetchDuckDuckGoHtml(
+  query: string,
+  rawLimit: number,
+  doFetch: typeof fetch,
+  signal: AbortSignal | undefined,
+): Promise<WebSearchResultItem[]> {
+  try {
+    const r = await doFetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+      headers: { 'User-Agent': FETCH_UA, Accept: 'text/html' },
+      signal: buildSignal(signal, SEARCH_TIMEOUT_MS),
+    });
+    if (!r.ok || r.status === 202) return [];
+    const body = (await readBoundedText(r)).text;
+    if (isSearchChallengePage(body, r.status)) return [];
+    return parseDuckDuckGoHtml(body, rawLimit);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipedia(
+  lang: 'it' | 'en',
+  query: string,
+  limit: number,
+  doFetch: typeof fetch,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+): Promise<WebSearchResultItem[]> {
+  try {
+    const r = await doFetch(
+      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${limit}`,
+      { headers, signal: buildSignal(signal, SEARCH_TIMEOUT_MS) },
+    );
+    if (!r.ok) return [];
+    const raw = (await readBoundedText(r)).text;
+    const data = JSON.parse(raw) as { query?: { search?: Array<{ title?: string; snippet?: string }> } };
+    return (data?.query?.search ?? []).slice(0, limit).map((x) => {
+      const title = cleanInline(String(x.title ?? ''));
+      return {
+        title,
+        url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`,
+        snippet: cleanInline(x.snippet ?? '').slice(0, 280),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function fetchMsLearn(
+  query: string,
+  limit: number,
+  doFetch: typeof fetch,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+): Promise<WebSearchResultItem[]> {
+  try {
+    const r = await doFetch(
+      `https://learn.microsoft.com/api/search?search=${encodeURIComponent(query)}&locale=en-us&%24top=${limit}`,
+      { headers: { ...headers, Accept: 'application/json' }, signal: buildSignal(signal, SEARCH_TIMEOUT_MS) },
+    );
+    if (!r.ok) return [];
+    const raw = (await readBoundedText(r)).text;
+    const data = JSON.parse(raw) as { results?: Array<{ title?: string; url?: string; description?: string }> };
+    return (data?.results ?? [])
+      .slice(0, limit)
+      .map((x) => ({
+        title: cleanInline(String(x.title ?? '')),
+        url: String(x.url ?? '').trim(),
+        snippet: cleanInline(String(x.description ?? '')).slice(0, 300),
+      }))
+      .filter((x) => x.title && x.url && !isAdOrTrackingUrl(x.url));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchStackOverflow(
+  query: string,
+  limit: number,
+  doFetch: typeof fetch,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+): Promise<WebSearchResultItem[]> {
+  try {
+    const r = await doFetch(
+      `https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(query)}&site=stackoverflow&pagesize=${limit}`,
+      { headers: { ...headers, Accept: 'application/json' }, signal: buildSignal(signal, SEARCH_TIMEOUT_MS) },
+    );
+    if (!r.ok) return [];
+    const raw = (await readBoundedText(r)).text;
+    const data = JSON.parse(raw) as {
+      items?: Array<{ title?: string; link?: string; tags?: string[]; score?: number; answer_count?: number }>;
+    };
+    return (data?.items ?? [])
+      .slice(0, limit)
+      .map((x) => {
+        const tags = Array.isArray(x.tags) && x.tags.length > 0 ? ` — tag: ${x.tags.slice(0, 5).join(', ')}` : '';
+        return {
+          title: cleanInline(String(x.title ?? '')),
+          url: String(x.link ?? '').trim(),
+          snippet: `Stack Overflow (score: ${x.score ?? 0}, risposte: ${x.answer_count ?? 0})${tags}`.slice(0, 280),
+        };
+      })
+      .filter((x) => x.title && x.url && !isAdOrTrackingUrl(x.url));
+  } catch {
+    return [];
+  }
+}
+
 // ---------------------------------------------------------------- web_search
 export interface WebSearchOptions {
   source?: string;
   maxResults?: number;
 }
+
+const NO_RELEVANT_WEB_RESULTS_MSG =
+  'Nessun risultato rilevante trovato per questa query (eventuali risultati irrilevanti, pubblicitari o bloccati sono stati filtrati). Riformula con 3-6 termini tecnici chiave oppure usa source="wiki" o source="github".';
 
 export async function runWebSearch(query: string, opts: WebSearchOptions = {}, deps: WebToolDeps = {}): Promise<WebSearchResult> {
   const q = String(query ?? '').trim();
@@ -374,6 +864,7 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
 
   const doFetch = deps.fetchImpl ?? fetch;
   const enc = encodeURIComponent(q);
+  const tightened = tightenSearchQuery(q);
   const headers = { 'User-Agent': SEARCH_UA, Accept: 'application/rss+xml,application/xml,application/json,text/html;q=0.8,*/*;q=0.5' };
 
   try {
@@ -383,7 +874,7 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
         signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
       });
       const body = r.ok ? (await readBoundedText(r)).text : '';
-      const items = parseRssItems(body, limit);
+      const items = parseRssItems(body, limit).filter((it) => !isAdOrTrackingUrl(it.url));
       return {
         ok: true,
         source,
@@ -394,25 +885,12 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
     }
 
     if (source === 'wiki') {
-      const queryWiki = async (lang: 'it' | 'en'): Promise<WebSearchResultItem[]> => {
-        const r = await doFetch(
-          `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${enc}&format=json&srlimit=${limit}`,
-          { headers, signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS) },
-        );
-        if (!r.ok) return [];
-        const raw = (await readBoundedText(r)).text;
-        const data = JSON.parse(raw) as { query?: { search?: Array<{ title?: string; snippet?: string }> } };
-        return (data?.query?.search ?? []).slice(0, limit).map((x) => {
-          const title = String(x.title ?? '');
-          return {
-            title,
-            url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`,
-            snippet: cleanInline(x.snippet ?? '').slice(0, 280),
-          };
-        });
-      };
-      let items = await queryWiki('it');
-      if (items.length === 0) items = await queryWiki('en');
+      let items = await fetchWikipedia('it', q, limit, doFetch, headers, deps.signal);
+      if (items.length === 0) items = await fetchWikipedia('en', q, limit, doFetch, headers, deps.signal);
+      if (items.length === 0 && tightened && tightened !== q) {
+        items = await fetchWikipedia('en', tightened, limit, doFetch, headers, deps.signal);
+        if (items.length === 0) items = await fetchWikipedia('it', tightened, limit, doFetch, headers, deps.signal);
+      }
       return {
         ok: true,
         source,
@@ -423,64 +901,79 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
     }
 
     if (source === 'github') {
-      const r = await doFetch(`https://api.github.com/search/repositories?q=${enc}&per_page=${limit}`, {
-        headers: { ...headers, Accept: 'application/vnd.github+json' },
-        signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
-      });
-      if (!r.ok) {
-        return { ok: false, source, query: q, results: [], text: `Errore ricerca GitHub: HTTP ${r.status}` };
+      const fetchGithubRepos = async (searchQ: string): Promise<{ ok: boolean; status: number; items: WebSearchResultItem[] }> => {
+        const r = await doFetch(`https://api.github.com/search/repositories?q=${encodeURIComponent(searchQ)}&per_page=${limit}`, {
+          headers: { ...headers, Accept: 'application/vnd.github+json' },
+          signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
+        });
+        if (!r.ok) return { ok: false, status: r.status, items: [] };
+        const raw = (await readBoundedText(r)).text;
+        const data = JSON.parse(raw) as {
+          items?: Array<{ full_name?: string; stargazers_count?: number; html_url?: string; description?: string }>;
+        };
+        const repos: WebSearchResultItem[] = (data?.items ?? []).slice(0, limit).map((repo) => ({
+          title: `${repo.full_name ?? ''} (★ ${repo.stargazers_count ?? 0})`,
+          url: String(repo.html_url ?? ''),
+          snippet: String(repo.description ?? '').slice(0, 260),
+        }));
+        return { ok: true, status: r.status, items: repos };
+      };
+
+      let resGh = await fetchGithubRepos(q);
+      if (!resGh.ok) {
+        return { ok: false, source, query: q, results: [], text: `Errore ricerca GitHub: HTTP ${resGh.status}` };
       }
-      const raw = (await readBoundedText(r)).text;
-      const data = JSON.parse(raw) as { items?: Array<{ full_name?: string; stargazers_count?: number; html_url?: string; description?: string }> };
-      const items: WebSearchResultItem[] = (data?.items ?? []).slice(0, limit).map((repo) => ({
-        title: `${repo.full_name ?? ''} (★ ${repo.stargazers_count ?? 0})`,
-        url: String(repo.html_url ?? ''),
-        snippet: String(repo.description ?? '').slice(0, 260),
-      }));
+      if (resGh.items.length === 0 && tightened && tightened !== q) {
+        const retryGh = await fetchGithubRepos(tightened);
+        if (retryGh.ok && retryGh.items.length > 0) resGh = retryGh;
+      }
       return {
         ok: true,
         source,
         query: q,
-        results: items,
-        text: wrapWebUntrusted(formatResults(items, 'Nessun repository GitHub trovato.'), `web_search (github): ${q}`),
+        results: resGh.items,
+        text: wrapWebUntrusted(formatResults(resGh.items, 'Nessun repository GitHub trovato.'), `web_search (github): ${q}`),
       };
     }
 
-    // source === 'web': Bing RSS -> DuckDuckGo HTML fallback -> Google News RSS fallback
-    let items: WebSearchResultItem[] = [];
-    try {
-      const r = await doFetch(`https://www.bing.com/search?q=${enc}&format=rss`, {
-        headers,
-        signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
-      });
-      if (r.ok) items = parseRssItems((await readBoundedText(r)).text, limit);
-    } catch {
-      /* fall through to DuckDuckGo */
+    // source === 'web':
+    // 1) Primary: DuckDuckGo HTML (Bing RSS is excluded because Microsoft serves poisoned decoy items with HTTP 200)
+    // 2) Auto-tighten long keyword-stuffed queries if initial search yields 0 or <2 relevant hits
+    // 3) Structured public API fallback (Microsoft Learn, StackOverflow, Wikipedia EN/IT) if DDG is blocked/empty
+    // Every stage passes through ad-filtering + strict query-relevance scoring so irrelevant noise is never returned.
+    const rawPoolLimit = Math.max(limit * 2, 12);
+    const candidates: WebSearchResultItem[] = [];
+
+    const ddgPrimary = await fetchDuckDuckGoHtml(q, rawPoolLimit, doFetch, deps.signal);
+    candidates.push(...ddgPrimary);
+    let items = filterAndRankResults(candidates, q, limit);
+
+    if (items.length < Math.min(2, limit) && tightened && tightened !== q) {
+      const ddgTight = await fetchDuckDuckGoHtml(tightened, rawPoolLimit, doFetch, deps.signal);
+      candidates.push(...ddgTight);
+      items = filterAndRankResults(candidates, q, limit);
     }
+
     if (items.length === 0) {
-      try {
-        const rDdg = await doFetch(`https://html.duckduckgo.com/html/?q=${enc}`, {
-          headers: { 'User-Agent': FETCH_UA, Accept: 'text/html' },
-          signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
-        });
-        if (rDdg.ok) items = parseDuckDuckGoHtml((await readBoundedText(rDdg)).text, limit);
-      } catch {
-        /* fall through to Google News RSS */
+      const fallbackQ = tightened || q;
+      const settled = await Promise.allSettled([
+        fetchMsLearn(fallbackQ, limit, doFetch, headers, deps.signal),
+        fetchStackOverflow(fallbackQ, limit, doFetch, headers, deps.signal),
+        fetchWikipedia('en', fallbackQ, limit, doFetch, headers, deps.signal),
+        fetchWikipedia('it', fallbackQ, limit, doFetch, headers, deps.signal),
+      ]);
+      for (const s of settled) {
+        if (s.status === 'fulfilled' && s.value.length > 0) candidates.push(...s.value);
       }
+      items = filterAndRankResults(candidates, q, limit);
     }
-    if (items.length === 0) {
-      const rNews = await doFetch(`https://news.google.com/rss/search?q=${enc}&hl=it&gl=IT&ceid=IT:it`, {
-        headers,
-        signal: buildSignal(deps.signal, SEARCH_TIMEOUT_MS),
-      });
-      if (rNews.ok) items = parseRssItems((await readBoundedText(rNews)).text, limit);
-    }
+
     return {
       ok: true,
       source,
       query: q,
       results: items,
-      text: wrapWebUntrusted(formatResults(items, 'Nessun risultato trovato.'), `web_search (web): ${q}`),
+      text: wrapWebUntrusted(formatResults(items, NO_RELEVANT_WEB_RESULTS_MSG), `web_search (web): ${q}`),
     };
   } catch (err) {
     return { ok: false, source, query: q, results: [], text: `Errore ricerca web: ${(err as Error).message}` };
@@ -488,6 +981,9 @@ export async function runWebSearch(query: string, opts: WebSearchOptions = {}, d
 }
 
 // ---------------------------------------------------------------- web_fetch
+const BINARY_CONTENT_TYPE_RE =
+  /^(?:image\/|audio\/|video\/|font\/|application\/(?:pdf|octet-stream|zip|gzip|x-gzip|x-tar|x-7z-compressed|x-rar-compressed|wasm|vnd\.ms-|vnd\.openxmlformats-))/i;
+
 export interface WebFetchOptions {
   maxChars?: number;
 }
@@ -558,6 +1054,20 @@ export async function runWebFetch(rawUrl: string, opts: WebFetchOptions = {}, de
     }
 
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    const mimeOnly = ct.split(';')[0].trim();
+    if (mimeOnly && BINARY_CONTENT_TYPE_RE.test(mimeOnly)) {
+      await res.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        url: rawUrl,
+        finalUrl: currentUrl,
+        status: res.status,
+        contentType: ct,
+        text: `Contenuto binario (${mimeOnly}) non leggibile come testo da web_fetch: ${currentUrl}`,
+        truncated: false,
+      };
+    }
+
     const { text: raw, truncatedBytes } = await readBoundedText(res, MAX_RAW_BYTES);
     const isPlain = ct.includes('json') || ct.includes('text/plain') || ct.includes('text/markdown');
     const clean = isPlain ? raw.trim() : stripHtml(raw);

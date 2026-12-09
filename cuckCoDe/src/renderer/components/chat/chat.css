@@ -289,6 +289,17 @@
   gap: var(--sp-3);
   margin-top: -2px;
 }
+.user-foot {
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  margin-top: 1px;
+  opacity: 0.72;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.msg-user:hover .user-foot,
+.msg-user:focus-within .user-foot {
+  opacity: 1;
+}
 .foot-btn {
   display: inline-flex;
   align-items: center;
@@ -300,9 +311,13 @@
   font-weight: var(--fw-medium);
   color: var(--text-secondary);
 }
-.foot-btn:hover {
+.foot-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+.foot-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .reasoning-toggle:hover {
   background: var(--bg-hover);

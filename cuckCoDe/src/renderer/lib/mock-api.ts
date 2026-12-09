@@ -1369,6 +1369,17 @@ export function createMockApi(): CuckApi {
       approvePlan: async () => submitText('/approve'),
       compact: async () => submitText('/compact'),
       clear: async () => submitText('/clear'),
+      undoPrompt: async (messageId) => {
+        if (state.running) throw new Error('Ferma prima l’agente in esecuzione.');
+        const idx = messages.findIndex((m) => m.id === messageId && m.kind === 'user');
+        if (idx < 0) throw new Error('Prompt non trovato nella conversazione.');
+        const target = messages[idx];
+        const text = target.kind === 'user' ? target.text : '';
+        messages = messages.slice(0, idx);
+        activeChatRecord.messages = messages;
+        agentCh.emit({ type: 'messages:reset', messages: [...messages] });
+        return { text };
+      },
       save: async (name) => {
         const info: SessionInfo = { name: name?.trim() || `sessione-${sessions.length + 1}`, savedAt: Date.now(), workspace: activeRoot, mode: state.mode, messageCount: messages.length };
         sessions = [info, ...sessions.filter((s) => s.name !== info.name)];

@@ -8,12 +8,17 @@ import {
   WEB_UNTRUSTED_END,
   WEB_UNTRUSTED_MARKER,
   decodeEntities,
+  filterAndRankResults,
+  isAdOrTrackingUrl,
   isPrivateIp,
+  isSearchChallengePage,
   parseDuckDuckGoHtml,
   parseRssItems,
   runWebFetch,
   runWebSearch,
+  scoreSearchResult,
   stripHtml,
+  tightenSearchQuery,
   validatePublicUrl,
   type LookupRecord,
 } from '../src/main/agent/web-tools';
@@ -247,14 +252,13 @@ describe('runWebSearch & runWebFetch (mocked fetch + SSRF redirect checks)', () 
     expect(DEFAULT_MAX_CHARS).toBe(10_000);
   });
 
-  it('web_search supports Bing RSS, DuckDuckGo fallback, Wikipedia IT->EN fallback, GitHub, and wraps output as untrusted', async () => {
+  it('web_search uses DuckDuckGo HTML primary (never poisoned Bing RSS), supports Wikipedia IT->EN, GitHub, and wraps output as untrusted', async () => {
     const called: string[] = [];
     const mockFetch: typeof fetch = async (input) => {
       const u = String(input);
       called.push(u);
-      if (u.includes('bing.com')) return makeResponse('<rss><channel></channel></rss>');
       if (u.includes('duckduckgo.com')) {
-        return makeResponse('<a class="result__a" href="https://docs.python.org/3/">Python Docs</a><a class="result__snippet">Official docs</a>');
+        return makeResponse('<a class="result__a" href="https://docs.python.org/3/">Python Docs</a><a class="result__snippet">Official python docs</a>');
       }
       if (u.includes('it.wikipedia.org')) return makeResponse(JSON.stringify({ query: { search: [] } }), { headers: { 'content-type': 'application/json' } });
       if (u.includes('en.wikipedia.org')) {
@@ -275,8 +279,8 @@ describe('runWebSearch & runWebFetch (mocked fetch + SSRF redirect checks)', () 
     expect(rWeb.ok).toBe(true);
     expect(rWeb.results[0]).toMatchObject({ title: 'Python Docs', url: 'https://docs.python.org/3/' });
     expect(rWeb.text).toContain(WEB_UNTRUSTED_MARKER);
-    expect(called.some((u) => u.includes('bing.com'))).toBe(true);
     expect(called.some((u) => u.includes('duckduckgo.com'))).toBe(true);
+    expect(called.some((u) => u.includes('bing.com'))).toBe(false);
 
     const rWiki = await runWebSearch('TypeScript', { source: 'wiki' }, { fetchImpl: mockFetch, mock: false });
     expect(rWiki.results[0]).toMatchObject({ title: 'TypeScript', url: 'https://en.wikipedia.org/wiki/TypeScript', snippet: 'Typed JS' });
@@ -285,6 +289,15 @@ describe('runWebSearch & runWebFetch (mocked fetch + SSRF redirect checks)', () 
     const rGh = await runWebSearch('vitest', { source: 'github' }, { fetchImpl: mockFetch, mock: false });
     expect(rGh.results[0].title).toContain('vitest-dev/vitest');
     expect(rGh.text).toContain(WEB_UNTRUSTED_MARKER);
+  });
+
+  it('web_fetch rejects binary MIME types cleanly instead of stripping binary garbage', async () => {
+    const pdfFetch: typeof fetch = async () =>
+      makeResponse('%PDF-1.7 binary payload', { status: 200, headers: { 'content-type': 'application/pdf' } });
+    const r = await runWebFetch('https://www.dmtf.org/DSP0134.pdf', {}, { fetchImpl: pdfFetch, lookupImpl: pubLookup, mock: false });
+    expect(r.ok).toBe(false);
+    expect(r.text).toMatch(/contenuto binario/i);
+    expect(r.text).toContain('application/pdf');
   });
 
   it('CUCK_WEB_MOCK=1 returns deterministic untrusted-wrapped results while still blocking SSRF in web_fetch', async () => {
@@ -301,6 +314,210 @@ describe('runWebSearch & runWebFetch (mocked fetch + SSRF redirect checks)', () 
     const rfBlocked = await runWebFetch('http://127.0.0.1:8080/health');
     expect(rfBlocked.ok).toBe(false);
     expect(rfBlocked.text).toMatch(/bloccato/i);
+  });
+});
+
+describe('web_search quality hardening: anti-noise, ad filtering, query tightening, challenge fallback', () => {
+  it('parseDuckDuckGoHtml skips ads, tracking redirects, challenge pages, and preserves snippet alignment when a result lacks a snippet', () => {
+    const html = `
+      <div class="result results_links result--ad">
+        <a class="result__a" href="//duckduckgo.com/y.js?ad_domain=spam.example&amp;ad_provider=bing">Sponsored Spam</a>
+        <a class="result__snippet">Buy now!</a>
+      </div>
+      <div class="result results_links web-result">
+        <h2 class="result__title"><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flearn.microsoft.com%2Fen-us%2Fwindows%2Fwin32%2Fapi%2Fsysinfoapi%2Fnf-sysinfoapi-getsystemfirmwaretable" class="result__a">GetSystemFirmwareTable (sysinfoapi.h)</a></h2>
+      </div>
+      <div class="result results_links web-result">
+        <h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.dmtf.org%2FDSP0134_3.9.0.pdf">SMBIOS Specification 3.9</a></h2>
+        <a class="result__snippet">System Management <b>BIOS</b> specification Type 1 and Type 2 serial number offsets.</a>
+      </div>
+    `;
+    const parsed = parseDuckDuckGoHtml(html, 5);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({
+      title: 'GetSystemFirmwareTable (sysinfoapi.h)',
+      url: 'https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable',
+      snippet: '',
+    });
+    expect(parsed[1]).toEqual({
+      title: 'SMBIOS Specification 3.9',
+      url: 'https://www.dmtf.org/DSP0134_3.9.0.pdf',
+      snippet: 'System Management BIOS specification Type 1 and Type 2 serial number offsets.',
+    });
+
+    expect(isSearchChallengePage('<div class="anomaly-modal">Unfortunately, bots use DuckDuckGo too.</div>', 200)).toBe(true);
+    expect(isSearchChallengePage('<html></html>', 202)).toBe(true);
+    expect(parseDuckDuckGoHtml('<div class="anomaly-modal"><form id="challenge-form"></form></div>', 5)).toEqual([]);
+    expect(isAdOrTrackingUrl('https://duckduckgo.com/y.js?ad_domain=test')).toBe(true);
+    expect(isAdOrTrackingUrl('https://www.bing.com/aclick?ld=abc')).toBe(true);
+    expect(isAdOrTrackingUrl('https://www.googleadservices.com/pagead/aclk')).toBe(true);
+    expect(isAdOrTrackingUrl('https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable')).toBe(false);
+  });
+
+  it('rejects real poisoned/unrelated garbage from 0mxgfcceb (taskbar colors & NSFW/forum noise) and ranks authoritative technical docs', () => {
+    const qSmbios = 'SMBIOS structure type 1 BIOS serial number offset type 2 baseboard serial number offset spec';
+    const qFirmware = 'GetSystemFirmwareTable RSMB raw table header signature parse SMBIOS structures C';
+
+    const poisonedSmbios = [
+      {
+        title: 'Personalizza i colori in Windows | Microsoft Support',
+        url: 'https://support.microsoft.com/it-it/windows/experience/personalization/personalize-your-colors-in-windows',
+        snippet: 'Personalizza i colori del menu Start e della barra delle applicazioni.',
+      },
+      {
+        title: 'Come Cambiare il Colore della Barra delle Applicazioni in Windows 11',
+        url: 'https://www.wikihow.it/Cambiare-il-colore-della-barra-delle-applicazioni-in-Windows-11',
+        snippet: 'Vai su Personalizzazione nel menu Impostazioni.',
+      },
+    ];
+    expect(filterAndRankResults(poisonedSmbios, qSmbios, 6)).toEqual([]);
+
+    const poisonedFirmware = [
+      {
+        title: 'Getting naked in public! - Reddit',
+        url: 'https://www.reddit.com/r/FlashingAndFlaunting/',
+        snippet: 'Girls and couples getting naughty in public places.',
+      },
+      {
+        title: 'Se désabonner de xhamster [Résolu]',
+        url: 'https://forums.commentcamarche.net/forum/affich-36239263-se-desabonner-de-xhamster',
+        snippet: 'Bonjour, je veux me désabonner de xhamster.',
+      },
+      {
+        // Unrelated MS Learn doc matching only generic words ("table"/"header") and zero technical anchors
+        title: 'PE Format - Win32 apps',
+        url: 'https://learn.microsoft.com/en-us/windows/win32/debug/pe-format',
+        snippet: 'Portable Executable header and section table layout.',
+      },
+    ];
+    expect(filterAndRankResults(poisonedFirmware, qFirmware, 6)).toEqual([]);
+
+    // Mixed good + bad + duplicate URL with utm tracking
+    const mixed = [
+      ...poisonedFirmware,
+      {
+        title: 'Some random blog about GetSystemFirmwareTable RSMB',
+        url: 'https://random-seo-blog.example/post',
+        snippet: 'Brief mention of GetSystemFirmwareTable and RSMB SMBIOS.',
+      },
+      {
+        title: 'GetSystemFirmwareTable function (sysinfoapi.h) - Win32 apps',
+        url: 'https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable?utm_source=test',
+        snippet: 'Retrieves the specified firmware table (RSMB raw SMBIOS table) from the firmware table provider.',
+      },
+      {
+        title: 'GetSystemFirmwareTable function (sysinfoapi.h) - Win32 apps',
+        url: 'https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable',
+        snippet: 'Short.',
+      },
+    ];
+    const ranked = filterAndRankResults(mixed, qFirmware, 5);
+    expect(ranked).toHaveLength(2);
+    expect(ranked[0].url).toContain('learn.microsoft.com');
+    expect(scoreSearchResult(ranked[0], qFirmware)).toBeGreaterThan(scoreSearchResult(ranked[1], qFirmware));
+  });
+
+  it('tightenSearchQuery compacts keyword-stuffed queries while keeping API identifiers & acronyms in order', () => {
+    const t1 = tightenSearchQuery('SMBIOS structure type 1 BIOS serial number offset type 2 baseboard serial number offset spec');
+    expect(t1.split(' ').length).toBeLessThanOrEqual(6);
+    expect(t1).toContain('SMBIOS');
+    expect(t1).toContain('BIOS');
+    expect(t1).toContain('baseboard');
+
+    const t2 = tightenSearchQuery('GetSystemFirmwareTable RSMB raw table header signature parse SMBIOS structures C');
+    expect(t2.split(' ').length).toBeLessThanOrEqual(6);
+    expect(t2).toContain('GetSystemFirmwareTable');
+    expect(t2).toContain('RSMB');
+    expect(t2).toContain('SMBIOS');
+
+    // Already concise queries are preserved untouched
+    expect(tightenSearchQuery('vitest mock fetch typescript')).toBe('vitest mock fetch typescript');
+  });
+
+  it('auto-tightens long queries when initial DDG search returns 0 hits', async () => {
+    const seenQueries: string[] = [];
+    const longQ = 'GetSystemFirmwareTable RSMB raw table header signature parse SMBIOS structures C';
+    const mockFetch: typeof fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.hostname.includes('duckduckgo.com')) {
+        const q = u.searchParams.get('q') ?? '';
+        seenQueries.push(q);
+        if (q.split(' ').length > 7) {
+          return makeResponse('<div id="links" class="results"></div>');
+        }
+        return makeResponse(
+          '<div class="result web-result"><a class="result__a" href="https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable">GetSystemFirmwareTable function (sysinfoapi.h)</a><a class="result__snippet">Raw SMBIOS (RSMB) firmware table.</a></div>',
+        );
+      }
+      return makeResponse('', { status: 404 });
+    };
+
+    const res = await runWebSearch(longQ, { source: 'web', maxResults: 4 }, { fetchImpl: mockFetch, mock: false });
+    expect(res.ok).toBe(true);
+    expect(seenQueries).toHaveLength(2);
+    expect(seenQueries[0]).toBe(longQ);
+    expect(seenQueries[1].split(' ').length).toBeLessThanOrEqual(6);
+    expect(res.results).toHaveLength(1);
+    expect(res.results[0].url).toContain('nf-sysinfoapi-getsystemfirmwaretable');
+  });
+
+  it('falls back to Microsoft Learn / StackOverflow / Wikipedia when DDG returns HTTP 202 CAPTCHA, and reports clearly when all results are irrelevant noise', async () => {
+    const q = 'GetSystemFirmwareTable RSMB raw table header signature parse SMBIOS structures C';
+    const captchaFallbackFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes('duckduckgo.com')) {
+        return makeResponse('<div class="anomaly-modal">bots use DuckDuckGo too</div>', { status: 202 });
+      }
+      if (u.includes('learn.microsoft.com/api/search')) {
+        return makeResponse(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Training for Data Engineers',
+                url: 'https://learn.microsoft.com/en-us/training/career-paths/data-engineer',
+                description: 'Unrelated training page.',
+              },
+              {
+                title: 'GetSystemFirmwareTable function (sysinfoapi.h) - Win32 apps',
+                url: 'https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable',
+                description: 'Retrieves the raw SMBIOS (RSMB) firmware table.',
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (u.includes('api.stackexchange.com')) {
+        return makeResponse(JSON.stringify({ items: [] }), { headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('wikipedia.org')) {
+        return makeResponse(JSON.stringify({ query: { search: [] } }), { headers: { 'content-type': 'application/json' } });
+      }
+      return makeResponse('', { status: 404 });
+    };
+
+    const resOk = await runWebSearch(q, { source: 'web', maxResults: 5 }, { fetchImpl: captchaFallbackFetch, mock: false });
+    expect(resOk.ok).toBe(true);
+    expect(resOk.results).toHaveLength(1);
+    expect(resOk.results[0].title).toContain('GetSystemFirmwareTable');
+
+    // When every backend returns only irrelevant garbage, report honestly with 0 results
+    const allGarbageFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes('duckduckgo.com')) {
+        return makeResponse(
+          '<div class="result web-result"><a class="result__a" href="https://www.wikihow.it/colori">Cambiare colore barra Windows</a><a class="result__snippet">Personalizzazione colori.</a></div>',
+        );
+      }
+      return makeResponse(JSON.stringify({ results: [], items: [], query: { search: [] } }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const resEmpty = await runWebSearch(q, { source: 'web', maxResults: 5 }, { fetchImpl: allGarbageFetch, mock: false });
+    expect(resEmpty.ok).toBe(true);
+    expect(resEmpty.results).toEqual([]);
+    expect(resEmpty.text).toMatch(/nessun risultato rilevante/i);
+    expect(resEmpty.text).toContain(WEB_UNTRUSTED_MARKER);
   });
 });
 

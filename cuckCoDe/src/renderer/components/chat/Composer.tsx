@@ -103,6 +103,7 @@ export function Composer() {
   const clearQueue = useStore((s) => s.clearQueue);
   const toast = useStore((s) => s.toast);
   const voiceStatus = useStore((s) => s.voiceStatus);
+  const composerDraft = useStore((s) => s.composerDraft);
   const queue = agent.queue ?? [];
   const [text, setText] = useState('');
   const [sel, setSel] = useState(0);
@@ -123,6 +124,56 @@ export function Composer() {
   const listRef = useRef<HTMLUListElement>(null);
   const history = useRef<string[]>([]);
   const histIdx = useRef(-1);
+  const undoStack = useRef<Array<{ text: string; caret: number }>>([]);
+  const redoStack = useRef<Array<{ text: string; caret: number }>>([]);
+  const lastEditAt = useRef(0);
+
+  const pushUndo = useCallback((snapText: string, snapCaret: number) => {
+    const stack = undoStack.current;
+    const prev = stack[stack.length - 1];
+    if (prev && prev.text === snapText) return;
+    stack.push({ text: snapText, caret: snapCaret });
+    if (stack.length > 100) stack.shift();
+    redoStack.current.length = 0;
+  }, []);
+
+  const restoreSnap = useCallback((snap: { text: string; caret: number }) => {
+    setText(snap.text);
+    setCaret(snap.caret);
+    setSel(0);
+    setDismissed(false);
+    setWikiDismissed(false);
+    histIdx.current = -1;
+    lastEditAt.current = 0;
+    requestAnimationFrame(() => {
+      ta.current?.focus();
+      ta.current?.setSelectionRange(snap.caret, snap.caret);
+    });
+  }, []);
+
+  const applyProgrammatic = useCallback(
+    (nextText: string, nextCaret = nextText.length, opts: { resetHist?: boolean } = {}) => {
+      const curCaret = ta.current ? ta.current.selectionStart : caretRef.current;
+      if (nextText !== textRef.current) pushUndo(textRef.current, curCaret);
+      setText(nextText);
+      setCaret(nextCaret);
+      setSel(0);
+      setDismissed(false);
+      setWikiDismissed(false);
+      if (opts.resetHist !== false) histIdx.current = -1;
+      lastEditAt.current = 0;
+      requestAnimationFrame(() => {
+        ta.current?.focus();
+        ta.current?.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [pushUndo],
+  );
+
+  useEffect(() => {
+    if (!composerDraft) return;
+    applyProgrammatic(composerDraft.text, composerDraft.text.length);
+  }, [composerDraft, applyProgrammatic]);
 
   // "/" autocomplete: a slash token at start of input or after whitespace, right before the caret.
   const slash = useMemo(() => {
@@ -183,8 +234,16 @@ export function Composer() {
     el.style.height = `${Math.min(el.scrollHeight, 19 * 10 + 4)}px`;
   }, [text]);
 
-  const change = (v: string) => {
+  const change = (v: string, nextCaret?: number) => {
+    const now = Date.now();
+    const cur = textRef.current;
+    const curCaret = ta.current ? ta.current.selectionStart : caretRef.current;
+    const delta = Math.abs(v.length - cur.length);
+    const boundary = delta > 1 || now - lastEditAt.current > 450 || /\s$/.test(v) !== /\s$/.test(cur);
+    if (v !== cur && boundary) pushUndo(cur, curCaret);
+    lastEditAt.current = now;
     setText(v);
+    if (nextCaret !== undefined) setCaret(nextCaret);
     setSel(0);
     setDismissed(false);
     setWikiDismissed(false);
@@ -211,17 +270,8 @@ export function Composer() {
     const trailSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
     const next = `${before}${leadSpace}${clean}${trailSpace}${after}`;
     const pos = before.length + leadSpace.length + clean.length;
-    setText(next);
-    setCaret(pos);
-    setSel(0);
-    setDismissed(false);
-    setWikiDismissed(false);
-    histIdx.current = -1;
-    requestAnimationFrame(() => {
-      ta.current?.focus();
-      ta.current?.setSelectionRange(pos, pos);
-    });
-  }, []);
+    applyProgrammatic(next, pos);
+  }, [applyProgrammatic]);
 
   const toggleVoice = useCallback(async () => {
     if (voicePhase === 'transcribing') return;
@@ -306,12 +356,7 @@ export function Composer() {
     const needsSpace = !tail.startsWith(' ');
     const insert = `[[${s.title}]]${needsSpace ? ' ' : ''}`;
     const pos = before.length + insert.length;
-    change(before + insert + tail);
-    setCaret(pos);
-    requestAnimationFrame(() => {
-      ta.current?.focus();
-      ta.current?.setSelectionRange(pos, pos);
-    });
+    applyProgrammatic(before + insert + tail, pos);
   };
 
   /** "[[" button: inserts the trigger at the current cursor position (or dismisses if already open). */
@@ -324,12 +369,7 @@ export function Composer() {
     const el = ta.current;
     const from = el ? el.selectionStart : caret;
     const to = el ? el.selectionEnd : caret;
-    change(text.slice(0, from) + '[[' + text.slice(to));
-    setCaret(from + 2);
-    requestAnimationFrame(() => {
-      ta.current?.focus();
-      ta.current?.setSelectionRange(from + 2, from + 2);
-    });
+    applyProgrammatic(text.slice(0, from) + '[[' + text.slice(to), from + 2);
   };
 
   const complete = (c: SlashCommand) => {
@@ -339,13 +379,8 @@ export function Composer() {
     const needsSpace = !rest.startsWith(' ');
     const insert = `${c.cmd}${needsSpace ? ' ' : ''}`;
     const pos = before.length + insert.length + (needsSpace ? 0 : 1);
-    change(before + insert + rest);
+    applyProgrammatic(before + insert + rest, pos);
     setDismissed(true);
-    setCaret(pos);
-    requestAnimationFrame(() => {
-      ta.current?.focus();
-      ta.current?.setSelectionRange(pos, pos);
-    });
   };
 
   const send = () => {
@@ -353,13 +388,40 @@ export function Composer() {
     if (!t) return;
     history.current.unshift(t);
     history.current.length = Math.min(history.current.length, 50);
-    change('');
+    pushUndo(text, ta.current ? ta.current.selectionStart : text.length);
+    lastEditAt.current = 0;
+    setText('');
     setCaret(0);
+    setSel(0);
+    setDismissed(false);
+    setWikiDismissed(false);
+    histIdx.current = -1;
     void submit(t);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) {
+        const prev = undoStack.current.pop();
+        if (prev) {
+          e.preventDefault();
+          redoStack.current.push({ text: textRef.current, caret: e.currentTarget.selectionStart });
+          restoreSnap(prev);
+        }
+        return;
+      }
+      if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        const next = redoStack.current.pop();
+        if (next) {
+          e.preventDefault();
+          undoStack.current.push({ text: textRef.current, caret: e.currentTarget.selectionStart });
+          restoreSnap(next);
+        }
+        return;
+      }
+    }
     if (wikiOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -402,11 +464,13 @@ export function Composer() {
     if (e.key === 'ArrowUp' && (text === '' || histIdx.current >= 0) && history.current.length) {
       e.preventDefault();
       histIdx.current = Math.min(histIdx.current + 1, history.current.length - 1);
-      setText(history.current[histIdx.current]);
+      const next = history.current[histIdx.current];
+      applyProgrammatic(next, next.length, { resetHist: false });
     } else if (e.key === 'ArrowDown' && histIdx.current >= 0) {
       e.preventDefault();
       histIdx.current -= 1;
-      setText(histIdx.current >= 0 ? history.current[histIdx.current] : '');
+      const next = histIdx.current >= 0 ? history.current[histIdx.current] : '';
+      applyProgrammatic(next, next.length, { resetHist: false });
     }
   };
 
@@ -550,8 +614,7 @@ export function Composer() {
           placeholder={agent.running ? 'Scrivi per mettere in coda… (/stop o Esc per fermare)' : 'Scrivi a Qwen4… (/ per i comandi, [[ per le note)'}
           aria-label="Messaggio per l’agente"
           onChange={(e) => {
-            change(e.target.value);
-            setCaret(e.target.selectionStart);
+            change(e.target.value, e.target.selectionStart);
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onClick={(e) => setCaret(e.currentTarget.selectionStart)}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { cx } from '../../lib/cx';
 
 interface TriggerProps {
@@ -18,16 +19,24 @@ interface Props {
   panelRole?: 'menu' | 'dialog';
   panelTestId?: string;
   panelLabel?: string;
-  /** Position the panel with viewport coordinates (flips above when it would overflow): for triggers inside scrolling lists. */
+  /** Position the panel in a document.body portal with viewport coordinates (flips above when it would overflow): for triggers inside scrolling/transformed lists. */
   fixed?: boolean;
 }
 
 /** Dismiss on outside press and Escape (Escape is consumed so global shortcuts ignore it). */
-export function useDismiss(open: boolean, close: () => void, ref: React.RefObject<HTMLElement | null>) {
+export function useDismiss(
+  open: boolean,
+  close: () => void,
+  ref: React.RefObject<HTMLElement | null>,
+  extraRef?: React.RefObject<HTMLElement | null>,
+) {
   useEffect(() => {
     if (!open) return;
     const down = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) close();
+      const target = e.target as Node;
+      const inPrimary = Boolean(ref.current && ref.current.contains(target));
+      const inExtra = Boolean(extraRef?.current && extraRef.current.contains(target));
+      if (!inPrimary && !inExtra) close();
     };
     const key = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -41,15 +50,16 @@ export function useDismiss(open: boolean, close: () => void, ref: React.RefObjec
       document.removeEventListener('mousedown', down);
       document.removeEventListener('keydown', key);
     };
-  }, [open, close, ref]);
+  }, [open, close, ref, extraRef]);
 }
 
 export function Popover({ trigger, children, placement = 'bottom-start', className, panelClassName, panelRole = 'menu', panelTestId, panelLabel, fixed }: Props) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
-  useDismiss(open, close, wrap);
+  useDismiss(open, close, wrap, fixed ? panelRef : undefined);
 
   useLayoutEffect(() => {
     if (!open || !fixed) {
@@ -57,7 +67,7 @@ export function Popover({ trigger, children, placement = 'bottom-start', classNa
       return;
     }
     const w = wrap.current?.getBoundingClientRect();
-    const panel = wrap.current?.querySelector<HTMLElement>('.pop-panel');
+    const panel = panelRef.current;
     if (!w || !panel) return;
     const ph = panel.offsetHeight;
     const pw = panel.offsetWidth;
@@ -69,21 +79,27 @@ export function Popover({ trigger, children, placement = 'bottom-start', classNa
 
   useEffect(() => {
     if (!open || !fixed) return;
-    window.addEventListener('scroll', close, true);
+    const onScroll = (e: Event) => {
+      if (panelRef.current && e.target instanceof Node && panelRef.current.contains(e.target)) return;
+      close();
+    };
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', close);
     return () => {
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
     };
   }, [open, fixed, close]);
 
   useEffect(() => {
-    if (open) wrap.current?.querySelector<HTMLElement>('[role^="menuitem"][aria-checked="true"], [role^="menuitem"]')?.focus();
-  }, [open, pos]);
+    if (!open) return;
+    if (fixed && !pos) return;
+    panelRef.current?.querySelector<HTMLElement>('[role^="menuitem"][aria-checked="true"], [role^="menuitem"]')?.focus();
+  }, [open, fixed, pos]);
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    const items = [...(wrap.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
+    const items = [...(panelRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
     if (!items.length) return;
     e.preventDefault();
     const idx = items.indexOf(document.activeElement as HTMLElement);
@@ -91,20 +107,24 @@ export function Popover({ trigger, children, placement = 'bottom-start', classNa
     items[next].focus();
   };
 
+  const panel = open ? (
+    <div
+      ref={panelRef}
+      className={cx('pop-panel', fixed ? 'pop-fixed' : `pop-${placement}`, panelClassName)}
+      style={fixed ? { top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden' } : undefined}
+      role={panelRole}
+      aria-label={panelLabel}
+      data-testid={panelTestId}
+      onKeyDown={onKey}
+    >
+      {children(close)}
+    </div>
+  ) : null;
+
   return (
     <div ref={wrap} className={cx('pop', className)} onKeyDown={onKey}>
       {trigger({ open, toggle: () => setOpen((v) => !v), 'aria-haspopup': panelRole, 'aria-expanded': open })}
-      {open && (
-        <div
-          className={cx('pop-panel', fixed ? 'pop-fixed' : `pop-${placement}`, panelClassName)}
-          style={fixed ? { top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden' } : undefined}
-          role={panelRole}
-          aria-label={panelLabel}
-          data-testid={panelTestId}
-        >
-          {children(close)}
-        </div>
-      )}
+      {fixed && panel ? createPortal(panel, document.body) : panel}
     </div>
   );
 }

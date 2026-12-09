@@ -98,7 +98,7 @@ describe('tool calling: native, fallback, XML', () => {
     expect(first.min_p).toBeUndefined();
     expect(first.presence_penalty).toBeUndefined();
     expect(first.max_tokens).toBeGreaterThanOrEqual(256);
-    expect(first.max_tokens).toBeLessThanOrEqual(8192);
+    expect(first.max_tokens).toBeLessThanOrEqual(h.nCtx.value ?? 16384);
     expect(String(first.messages[0].content)).toContain('Ragiona a fondo');
     // second request carries the tool result, prefixed as untrusted data
     expect(mock.requests).toHaveLength(2);
@@ -187,7 +187,7 @@ describe('tool calling: native, fallback, XML', () => {
 });
 
 describe('thinking and reasoning', () => {
-  it('v3 default: deep thinking is ON, uses thinking sampling (max_tokens 8192 cap) and keeps reasoning separate', async () => {
+  it('v3 default: deep thinking is ON, uses thinking sampling (free up to nCtx) and keeps reasoning separate', async () => {
     const h = setup();
     expect(h.runner.getState()).toMatchObject({ think: 'on', thinkActive: true });
     await h.runner.submit('spiegami questo codice');
@@ -195,7 +195,8 @@ describe('thinking and reasoning', () => {
     expect(req.chat_template_kwargs).toEqual({ enable_thinking: true });
     expect(req).toMatchObject({ temperature: 0.6, top_p: 0.95, top_k: 20 });
     expect(req.min_p).toBeUndefined();
-    expect(req.max_tokens).toBe(8192);
+    expect(req.max_tokens).toBeGreaterThan(8192);
+    expect(req.max_tokens).toBeLessThanOrEqual(h.nCtx.value ?? 16384);
     expect(req.presence_penalty).toBeUndefined();
     const a = h.assistants()[0];
     expect(a.thinking).toBe(true);

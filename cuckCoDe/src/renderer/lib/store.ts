@@ -155,6 +155,7 @@ interface Store {
   confirm: ConfirmRequest | null;
   dialog: DialogState;
   serverBusy: boolean;
+  composerDraft: { text: string; seq: number } | null;
 
   // actions
   toast: (level: ToastLevel, text: string, action?: ToastAction) => void;
@@ -195,6 +196,7 @@ interface Store {
   termClear: () => void;
   setActiveRun: (id: string | null) => void;
   submit: (text: string) => Promise<void>;
+  undoPrompt: (messageId: string) => Promise<void>;
   respondApproval: (id: string, d: ApprovalDecision) => void;
   stopAgent: () => void;
   removeQueued: (id: string) => void;
@@ -285,6 +287,7 @@ export const useStore = create<Store>((set, get) => {
     confirm: null,
     dialog: null,
     serverBusy: false,
+    composerDraft: null,
 
     toast: (level, text, action) => {
       const id = ++toastSeq;
@@ -474,6 +477,13 @@ export const useStore = create<Store>((set, get) => {
 
     submit: async (text) => {
       await guard(api.agent.submit(text), fail);
+    },
+    undoPrompt: async (messageId) => {
+      const res = await guard(api.agent.undoPrompt(messageId), fail);
+      if (!res) return;
+      set((s) => ({ composerDraft: { text: res.text, seq: (s.composerDraft?.seq ?? 0) + 1 } }));
+      await syncAgent();
+      get().toast('info', 'Prompt annullato e riportato nell’editor.');
     },
     respondApproval: (id, d) => void guard(api.agent.respondApproval(id, d), fail),
     stopAgent: () => void guard(api.agent.stop(), fail),

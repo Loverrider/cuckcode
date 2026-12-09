@@ -61,8 +61,9 @@ describe('delegate_explore (runner integration)', () => {
     expect(card?.title).toContain('delegate_explore');
     expect(card?.output).toContain('CAUSA-MOCK-42');
     expect(h.assistants().at(-1)?.text).toContain('Esplorazione delegata completata');
-    // The explorer report is a diagnosis: the next main step thinks deep (pre-edit) with think 'on'.
-    expect(mock.requests[4].max_tokens).toBe(8192);
+    // The explorer report is a diagnosis: the next main step thinks deep (pre-edit) with free nCtx budget.
+    expect(mock.requests[4].chat_template_kwargs?.enable_thinking).toBe(true);
+    expect(mock.requests[4].max_tokens).toBeGreaterThan(8192);
     expect(h.runner.getState()).toMatchObject({ running: false, phase: 'idle' });
   });
 

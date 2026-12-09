@@ -29,7 +29,7 @@ import { detectStackTerms, stackFromFiles } from '../vault/areas';
 import { FailureTracker, normalizeErrorLine, type FixedEvent } from '../vault/error-memory';
 import type { GoalNoteSpec, VaultService } from '../vault/vault-service';
 import { buildDecisionDraft, buildFixDraft, buildFixSummaryRequest, fallbackFixSummary, parseFixSummary } from '../vault/writeback';
-import type { ChatMessage } from './chat-types';
+import type { ChatMessage, WireToolCall } from './chat-types';
 import {
   buildSummaryMessage,
   buildSummaryRequest,
@@ -54,6 +54,7 @@ import {
   stripGoalMarkers,
 } from './prompts';
 import { DEFAULT_NCTX } from './sampling';
+import { REASONING_CAP_CHARS, type LoopChannel, type LoopReason } from './stream-loop-guard';
 import { isAllowlistedBuildCommand, isReadOnlyCommand, wrapUntrusted } from './security';
 import { decideStepThinking, splitThink, type ThinkInput } from './thinking';
 import { normalizeToolCalls, toWireToolCall, type ParsedToolCall } from './tool-parser';
@@ -250,6 +251,170 @@ export function semanticFailureSignature(
     stableArgs[k] = args[k];
   }
   return `${toolName}:${JSON.stringify(stableArgs)}:${extractNormalizedErrorKey(failureOutput)}`;
+}
+
+export interface TruncatedToolInfo {
+  name: string;
+  path?: string;
+}
+
+function extractPathFromRawArgs(raw: string): string | undefined {
+  const jsonMatch = /"(?:path|file_path|file)"\s*:\s*"([^"\r\n]+)"/.exec(raw);
+  if (jsonMatch?.[1]) return jsonMatch[1].replace(/\\\\/g, '\\').trim() || undefined;
+  const xmlMatch = /<parameter=(?:path|file_path|file)\s*>\s*([^<\r\n]+)/.exec(raw);
+  return xmlMatch?.[1]?.trim() || undefined;
+}
+
+/** Identifies a tool call cut off by finish_reason === 'length' (native, JSON <tool_call>, or Qwen XML). */
+export function detectTruncatedTool(
+  nativeCalls: readonly WireToolCall[] | undefined,
+  extractedCalls: readonly ParsedToolCall[],
+  rawText: string,
+): TruncatedToolInfo | null {
+  if (nativeCalls && nativeCalls.length > 0) {
+    const tc = nativeCalls[nativeCalls.length - 1];
+    const name = (tc.function?.name ?? '').trim();
+    if (name) return { name, path: extractPathFromRawArgs(tc.function?.arguments ?? '') };
+  }
+  if (extractedCalls.length > 0) {
+    const tc = extractedCalls[extractedCalls.length - 1];
+    const name = tc.name.trim();
+    if (name) {
+      const argPath = typeof tc.args.path === 'string' && tc.args.path.trim() ? tc.args.path.trim() : extractPathFromRawArgs(tc.rawArguments);
+      return { name, path: argPath };
+    }
+  }
+  if (rawText && (rawText.includes('<tool_call>') || rawText.includes('<function='))) {
+    const fnMatch = /<function=([^>\s]+)\s*>/.exec(rawText);
+    if (fnMatch?.[1]) return { name: fnMatch[1].trim(), path: extractPathFromRawArgs(rawText) };
+    const nameMatch = /"name"\s*:\s*"([^"]+)"/.exec(rawText);
+    if (nameMatch?.[1]) return { name: nameMatch[1].trim(), path: extractPathFromRawArgs(rawText) };
+  }
+  return null;
+}
+
+const REASONING_CAP_EXCERPT_CHARS = 1000;
+
+/** Extracts a clean bounded tail excerpt from a long non-repeating reasoning block hit by reasoning-cap. */
+function extractReasoningTailExcerpt(reasoning: string, maxChars = REASONING_CAP_EXCERPT_CHARS): string {
+  const trimmed = reasoning.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= maxChars) return trimmed;
+  let slice = trimmed.slice(trimmed.length - maxChars);
+  const paraBreak = slice.indexOf('\n\n');
+  if (paraBreak >= 0 && paraBreak < maxChars * 0.45) {
+    slice = slice.slice(paraBreak + 2);
+  } else {
+    const lineBreak = slice.indexOf('\n');
+    if (lineBreak >= 0 && lineBreak < maxChars * 0.35) slice = slice.slice(lineBreak + 1);
+  }
+  return `…${slice.trimStart()}`;
+}
+
+/**
+ * Produces non-empty wire assistant content after a truncated/looped generation so `messages` always
+ * maintains strict `user -> assistant -> user` alternation for llama-server Jinja templates without
+ * echoing looping reasoning back into context.
+ */
+function buildTruncatedAssistantContent(opts: {
+  cleanedText: string;
+  reasoning: string;
+  loopChannel: LoopChannel | null;
+  loopReason: LoopReason | null;
+}): string {
+  if (opts.cleanedText.trim()) return opts.cleanedText;
+  if (opts.loopChannel === 'reasoning' && opts.loopReason === 'reasoning-cap') {
+    const excerpt = extractReasoningTailExcerpt(opts.reasoning);
+    return excerpt
+      ? `[Ragionamento interrotto al limite di sicurezza — estratto finale]\n${excerpt}`
+      : '[Ragionamento interrotto al limite di sicurezza prima dell’azione.]';
+  }
+  if (opts.loopChannel === 'reasoning') return '[Ragionamento interrotto per loop ripetitivo.]';
+  if (opts.loopChannel === 'tool_calls') return '[Chiamata tool interrotta per loop ripetitivo.]';
+  if (opts.loopChannel === 'content') return '[Risposta interrotta per loop ripetitivo.]';
+  return '[Generazione interrotta per limite token.]';
+}
+
+/** Targeted recovery instruction when finish_reason === 'length' or 'loop' cuts off thinking, a tool call, or visible text. */
+export function buildTruncationRecoveryPrompt(opts: {
+  truncatedTool: TruncatedToolInfo | null;
+  truncatedInReasoning: boolean;
+  loopChannel?: LoopChannel | null;
+  loopReason?: LoopReason | null;
+}): string {
+  if (opts.loopChannel === 'reasoning' && opts.loopReason === 'reasoning-cap') {
+    return (
+      'Hai ragionato a lungo senza ancora passare all’azione, quindi il ragionamento interno è stato fermato al limite di sicurezza. ' +
+      'Il ragionamento esteso è stato disattivato per questo passo: passa SUBITO all’azione chiamando direttamente il prossimo tool necessario (o rispondendo in modo conciso).'
+    );
+  }
+  if (opts.loopChannel === 'reasoning') {
+    return (
+      'Il ragionamento interno è entrato in un loop ripetitivo ed è stato fermato automaticamente. ' +
+      'Il ragionamento esteso è stato disattivato per questo passo: agisci SUBITO chiamando direttamente il prossimo tool necessario (o rispondendo brevemente).'
+    );
+  }
+  if (opts.loopChannel === 'tool_calls') {
+    const toolName = opts.truncatedTool?.name ? `\`${opts.truncatedTool.name}\`` : 'un tool';
+    const target = opts.truncatedTool?.path ? ` (${opts.truncatedTool.path})` : '';
+    return `La chiamata a ${toolName}${target} è entrata in un loop ripetitivo ed è stata fermata senza eseguirla. Ripeti l’operazione in modo compatto o dividi la modifica in passi più piccoli.`;
+  }
+  if (opts.loopChannel === 'content') {
+    return 'La risposta è entrata in un loop ripetitivo ed è stata fermata automaticamente. Concludi in modo diretto e conciso senza ripetere il testo precedente.';
+  }
+  if (opts.truncatedTool) {
+    const target = opts.truncatedTool.path ? ` (${opts.truncatedTool.path})` : '';
+    if (opts.truncatedTool.name === 'write_file') {
+      return (
+        `La chiamata a \`write_file\`${target} è stata troncata per limite token e NON è stata eseguita. ` +
+        'NON riscrivere l’intero file in un’unica chiamata `write_file`: crea ora una prima versione compatta/scheletro (<= 150–200 righe) ' +
+        'oppure dividi il codice in moduli più piccoli, poi aggiungi le sezioni restanti con `edit_file` chirurgici.'
+      );
+    }
+    return `La chiamata al tool \`${opts.truncatedTool.name}\`${target} è stata troncata per limite token e NON è stata eseguita. Ripeti la chiamata in modo più compatto o suddividila in passi più piccoli.`;
+  }
+  if (opts.truncatedInReasoning) {
+    return (
+      'Hai esaurito il limite di token nel ragionamento interno prima di produrre output o chiamare un tool. ' +
+      'Il ragionamento esteso è stato disattivato per questo passo: agisci SUBITO chiamando direttamente il prossimo tool necessario (o rispondendo brevemente). ' +
+      'Se devi creare un file lungo con `write_file`, scrivi prima la struttura base (<= 200 righe) e completa poi con `edit_file`.'
+    );
+  }
+  return 'Riprendi dal punto di interruzione senza ripetere il testo. Se stavi chiamando un tool, ripeti la chiamata completa in passi più piccoli. Nessuna chiamata del frammento interrotto è stata eseguita.';
+}
+
+const INTERNAL_USER_MSG_RE =
+  /^(?:\[RIEPILOGO DEL CONTESTO PRECEDENTE\]|\[VERIFICA OBBLIGATORIA PRIMA DI CONCLUDERE\]|\[ALLINEA CHECKLIST PRIMA DI CHIUDERE|AUDIT OBBLIGATORIO DI COMPLETAMENTO \/GOAL:|Continua autonomamente verso il completamento|Riprendi dal punto di interruzione|La chiamata (?:a|al tool) |Hai esaurito il limite di token nel ragionamento|Hai ragionato a lungo|Il ragionamento interno è entrato in un loop|La risposta è entrata in un loop)/;
+
+/**
+ * Finds the index in `messages` (LLM history) corresponding to `ui[uiIdx]` (a `UserMessage`).
+ * Uses exact `uiId` when present, falling back to ordinal matching over non-internal user messages for legacy saved chats.
+ */
+export function findApiIndexForUserPrompt(
+  ui: readonly UiMessage[],
+  messages: readonly ChatMessage[],
+  uiIdx: number,
+): number {
+  const target = ui[uiIdx];
+  if (!target || target.kind !== 'user') return -1;
+  if (uiIdx === 0) return 0;
+  const byId = messages.findIndex((m) => m.role === 'user' && m.uiId === target.id);
+  if (byId >= 0) return byId;
+
+  // Legacy saved chats without `uiId`: match by ordinal among real user turns.
+  let userOrdinal = 0;
+  for (let i = 0; i < uiIdx; i++) {
+    if (ui[i].kind === 'user') userOrdinal++;
+  }
+  const realUserIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    if (INTERNAL_USER_MSG_RE.test(m.content)) continue;
+    realUserIndices.push(i);
+  }
+  if (userOrdinal < realUserIndices.length) return realUserIndices[userOrdinal];
+  return -1;
 }
 
 interface ChatMeta {
@@ -491,6 +656,59 @@ export class AgentRunner {
   async clear(): Promise<void> {
     if (this.state.running) return this.notice('warn', BUSY_TEXT);
     await this.newChat(this.chat.projectRoot ?? this.projectKey());
+  }
+
+  /**
+   * Rewinds the active conversation to right before the given UI user message and returns its original text
+   * so the composer can restore it for editing/resending.
+   */
+  async undoPrompt(messageId: string): Promise<{ text: string }> {
+    if (this.state.running) throw new Error('Ferma prima l’agente in esecuzione.');
+    const uiIdx = this.ui.findIndex((m) => m.id === messageId && m.kind === 'user');
+    if (uiIdx < 0) throw new Error('Prompt non trovato nella conversazione.');
+    const target = this.ui[uiIdx];
+    if (target.kind !== 'user') throw new Error('Prompt non trovato nella conversazione.');
+
+    const apiIdx = findApiIndexForUserPrompt(this.ui, this.messages, uiIdx);
+    if (apiIdx < 0) {
+      throw new Error('Impossibile annullare questo prompt perché precede una compattazione del contesto.');
+    }
+
+    this.ui = this.ui.slice(0, uiIdx);
+    this.messages = this.messages.slice(0, apiIdx);
+    this.baseSystemPrompt = null;
+    this.baseSystemKey = '';
+    this.baseVaultText = '';
+    this.baseTodosSig = '';
+    this.lastPromptTokens = null;
+    this.turnWorkingMemoryText = '';
+    this.turnResumeText = '';
+    this.workingMemory.reset();
+    this.workingMemory.hydrateFromUi(this.ui);
+    this.tracker.reset();
+    this.goalNote = null;
+    this.doneTodoTitles.clear();
+    this.state.goal = null;
+    this.state.lastPlan = null;
+    this.state.planReady = false;
+    this.state.tokPerSec = null;
+    this.state.mode = 'code';
+    this.state.activeCommand = null;
+    if (this.ui.length === 0) {
+      this.state.todos = [];
+      this.touched.clear();
+      this.commandLog = [];
+      this.state.context.compactions = 0;
+    }
+
+    this.chat.dirty = true;
+    this.chat.updatedAt = Date.now();
+    this.refreshContext();
+    this.opts.emit({ type: 'messages:reset', messages: this.getMessages() });
+    this.emitState();
+    if (this.chat.persisted) await this.flushSave();
+    this.opts.onChatChanged?.();
+    return { text: target.text };
   }
 
   // ------------------------------------------------------------ chats (auto-saved conversations)
@@ -1095,9 +1313,10 @@ export class AgentRunner {
       prevTail && prevTail.role === 'assistant' && /^\[(?:Turno|Risposta) precedente interrott/i.test(prevTail.content),
     );
     const hadPriorWork = this.messages.length > 0 || this.state.todos.length > 0 || this.touched.size > 0 || this.workingMemory.hasEditedFiles();
-    this.messages.push({ role: 'user', content: userText });
-    if (o.showUser) {
-      this.addUi({ id: randomUUID(), kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
+    const uiId = o.showUser ? randomUUID() : undefined;
+    this.messages.push(uiId ? { role: 'user', content: userText, uiId } : { role: 'user', content: userText });
+    if (uiId) {
+      this.addUi({ id: uiId, kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
     }
     this.branch = await this.opts.git.branchLabel().catch(() => ({ branch: null, isWorktree: false }));
     if (o.showUser) {
@@ -1190,13 +1409,32 @@ export class AgentRunner {
         step.afterTruncation = gen.truncated;
         finalText = truncatedText + gen.text;
         if (gen.truncated) {
-          stalledChunks = !gen.text || gen.text === lastChunk ? stalledChunks + 1 : 0;
-          if (stalledChunks >= 3) throw new Error('Il modello esaurisce i token senza produrre nuovi contenuti.');
+          stalledChunks = gen.loopChannel || !gen.text || gen.text === lastChunk ? stalledChunks + 1 : 0;
+          if (stalledChunks >= 3) {
+            throw new Error(
+              gen.loopReason === 'reasoning-cap'
+                ? 'Il modello ha superato ripetutamente il limite di ragionamento senza produrre nuovi contenuti.'
+                : gen.loopChannel
+                  ? 'Il modello è entrato ripetutamente in loop senza produrre nuovi contenuti.'
+                  : 'Il modello esaurisce i token senza produrre nuovi contenuti.',
+            );
+          }
           lastChunk = gen.text;
-          truncatedText = finalText ? finalText + '\n' : '';
-          this.messages.push({ role: 'user', content: 'Riprendi dal punto di interruzione senza ripetere il testo. Se stavi chiamando un tool, ripeti la chiamata completa in passi più piccoli. Nessuna chiamata del frammento interrotto è stata eseguita.' });
+          truncatedText = finalText && !gen.loopChannel ? finalText + '\n' : '';
+          this.messages.push({
+            role: 'user',
+            content: buildTruncationRecoveryPrompt({
+              truncatedTool: gen.truncatedTool,
+              truncatedInReasoning: gen.truncatedInReasoning,
+              loopChannel: gen.loopChannel,
+              loopReason: gen.loopReason,
+            }),
+          });
           continue;
         }
+        truncatedText = '';
+        lastChunk = '';
+        stalledChunks = 0;
         if (gen.calls.length === 0) {
           // Automatic verification gate: in coding modes, if code/script files were modified and never verified
           // after the last edit (or the last command failed), force one real test round before concluding.
@@ -1237,9 +1475,6 @@ export class AgentRunner {
           }
           return { text: finalText, aborted: false, failed: false };
         }
-        truncatedText = '';
-        lastChunk = '';
-        stalledChunks = 0;
 
         let anyInvalid = false;
         const failures: string[] = [];
@@ -1404,7 +1639,15 @@ export class AgentRunner {
     thinking: boolean,
     signal: AbortSignal,
     maxTokens?: number,
-  ): Promise<{ text: string; calls: ParsedToolCall[]; truncated: boolean }> {
+  ): Promise<{
+    text: string;
+    calls: ParsedToolCall[];
+    truncated: boolean;
+    truncatedTool: TruncatedToolInfo | null;
+    truncatedInReasoning: boolean;
+    loopChannel: LoopChannel | null;
+    loopReason: LoopReason | null;
+  }> {
     const readOnly = modeMeta(this.state.mode).readOnly;
     const request: ChatMessage[] = this.buildRequestMessages();
     const rawEstimate = estimateTokens(request, 1);
@@ -1461,9 +1704,19 @@ export class AgentRunner {
     const split = splitThink(result.content);
     const reasoning = [result.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
     const extracted = normalizeToolCalls(result.toolCalls, split.text);
-    const truncated = result.finishReason === 'length';
+    const loopChannel = result.loopChannel ?? null;
+    const rawReasoningChars = result.reasoning.length + split.reasoning.length;
+    const loopReason: LoopReason | null =
+      loopChannel === 'reasoning' && rawReasoningChars >= REASONING_CAP_CHARS - 64
+        ? 'reasoning-cap'
+        : loopChannel
+          ? 'tail-cycle'
+          : null;
+    const truncated = result.finishReason === 'length' || result.finishReason === 'loop';
     // A repaired JSON prefix can look valid even though its arguments are incomplete.
     const calls = truncated ? [] : extracted.calls;
+    const truncatedTool = truncated ? detectTruncatedTool(result.toolCalls, extracted.calls, split.text) : null;
+    const truncatedInReasoning = truncated && !truncatedTool && !extracted.cleanedText && reasoning.length > 0;
     const visible = stripGoalMarkers(extracted.cleanedText);
 
     if (msg) {
@@ -1477,7 +1730,10 @@ export class AgentRunner {
       this.addSystem('warn', 'Il modello ha restituito una risposta vuota.');
     }
 
-    const assistant: ChatMessage = { role: 'assistant', content: extracted.cleanedText };
+    const assistantContent = truncated
+      ? buildTruncatedAssistantContent({ cleanedText: extracted.cleanedText, reasoning, loopChannel, loopReason })
+      : extracted.cleanedText;
+    const assistant: ChatMessage = { role: 'assistant', content: assistantContent };
     if (calls.length > 0) {
       assistant.tool_calls = calls.map(toWireToolCall);
       // Interleaved thinking: the hypothesis behind these calls stays visible to the model for the rest of THIS turn
@@ -1487,7 +1743,7 @@ export class AgentRunner {
     this.messages.push(assistant);
     this.refreshContext();
     this.emitState();
-    return { text: extracted.cleanedText, calls, truncated };
+    return { text: extracted.cleanedText, calls, truncated, truncatedTool, truncatedInReasoning, loopChannel, loopReason };
   }
 
   // ------------------------------------------------------------ tools

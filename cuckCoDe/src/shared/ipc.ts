@@ -149,6 +149,8 @@ export interface CuckApi {
     approvePlan(): Promise<void>;
     compact(): Promise<void>;
     clear(): Promise<void>;
+    /** Rewinds the conversation to right before the given user message and returns its original text for editing. */
+    undoPrompt(messageId: string): Promise<{ text: string }>;
     save(name?: string): Promise<SessionInfo>;
     resume(name?: string): Promise<void>;
     listSessions(): Promise<SessionInfo[]>;

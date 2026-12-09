@@ -17,6 +17,7 @@ import {
   ListChecks,
   Search,
   SquareTerminal,
+  Undo2,
   X,
   ExternalLink,
   type LucideIcon,
@@ -27,6 +28,7 @@ import { displayNoteTitle, formatDuration, wordCount } from '../../lib/format';
 import { renderMarkdown } from '../../lib/markdown';
 import { useStore } from '../../lib/store';
 import { cleanError } from '../../lib/errors';
+import { copyToClipboard } from '../../lib/clipboard';
 import { cx } from '../../lib/cx';
 import { InlineRows } from '../panels/DiffView';
 import { Button } from '../ui/Button';
@@ -167,13 +169,45 @@ function renderUserText(body: string) {
 }
 
 export const UserBubble = memo(function UserBubble({ m }: { m: UserMessage }) {
+  const [copied, setCopied] = useState(false);
+  const running = useStore((s) => s.agent.running);
+  const undoPrompt = useStore((s) => s.undoPrompt);
+  const toast = useStore((s) => s.toast);
   const cmd = useMemo(() => commandOf(m), [m]);
   const body = cmd?.body ?? m.text;
   const content = useMemo(() => renderUserText(body), [body]);
+
+  const copy = () => {
+    void copyToClipboard(m.text)
+      .then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      })
+      .catch((e: unknown) => toast('error', cleanError(e)));
+  };
+
   return (
     <div className="msg msg-user">
       {cmd && <span className="msg-meta mono">{cmd.slash}</span>}
       <div className="user-bubble selectable">{content}</div>
+      <div className="msg-foot user-foot">
+        <button type="button" className="foot-btn" data-testid="user-copy" aria-label="Copia il prompt" title="Copia il prompt" onClick={copy}>
+          <Ic icon={copied ? Check : Copy} size={13} />
+          {copied ? 'Copiato' : 'Copia'}
+        </button>
+        <button
+          type="button"
+          className="foot-btn"
+          data-testid="user-undo"
+          aria-label="Annulla questo prompt e riportalo nell’editor"
+          title={running ? 'Ferma prima l’agente per fare Undo' : 'Annulla da questo prompt e riportalo nell’editor'}
+          disabled={running}
+          onClick={() => void undoPrompt(m.id)}
+        >
+          <Ic icon={Undo2} size={13} />
+          Undo
+        </button>
+      </div>
     </div>
   );
 });
@@ -182,7 +216,7 @@ function onMarkdownClick(e: MouseEvent<HTMLDivElement>) {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-copy]');
   if (!btn) return;
   const code = btn.closest('.code-block')?.querySelector('pre code')?.textContent ?? '';
-  void navigator.clipboard.writeText(code).then(() => {
+  void copyToClipboard(code).then(() => {
     btn.textContent = 'Copiato';
     window.setTimeout(() => (btn.textContent = 'Copia'), 1400);
   });
@@ -206,8 +240,7 @@ export const AssistantBlock = memo(function AssistantBlock({ m }: { m: Assistant
   const preview = useMemo(() => (thinkingNow && !open ? reasoningPreview(m.reasoning) : ''), [m.reasoning, thinkingNow, open]);
 
   const copy = () => {
-    void navigator.clipboard
-      .writeText(m.text)
+    void copyToClipboard(m.text)
       .then(() => {
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1400);
