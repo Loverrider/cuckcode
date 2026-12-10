@@ -19,6 +19,7 @@
 //   [[goal]]             /goal flow: update_todo -> write_file goal.txt -> text + <!-- GOAL_COMPLETE -->;
 //                        the audit prompt ("AUDIT OBBLIGATORIO") -> read_file goal.txt -> COMPLETE
 //   [[goal-audit-fail]]  like [[goal]] but the FIRST audit answers without the marker
+//   [[goal-code]]        like [[goal]] but writes a real C source src/net/adapter.c instead of goal.txt
 //   [[cmd-fail-then-fix]] run_command (if fixed.txt exists: "build ok", exit 0; else a TS2322 error, exit 1) ->
 //                        write_file fixed.txt -> the same run_command again (now passes) -> final text
 //   [[vault-search]]     native vault_search "contrasto" -> final text
@@ -38,11 +39,15 @@
 //   [[delegate-explore]] main agent: native delegate_explore {question with [[explore]]} -> "Esplorazione delegata completata."
 //   [[delegate-explore-slow]] same, but the question carries [[explore-slow]]
 // Fresh-Eyes auditor (system prompt contains REVISORE FRESH-EYES; markers come from the goal text it receives):
-//   default                 -> "## Verdetto: PASS" at once (no tools)
+// (every report carries a "## Copertura Requisiti" matrix unless stated otherwise)
+//   default                 -> all [IMPLEMENTATO] + "## Verdetto: PASS" at once (no tools)
 //   [[audit-issues-once]]   -> round 1: read_file goal.c -> ISSUES with a CRITICO line; round 2+: PASS
 //   [[audit-issues-always]] -> read_file goal.c -> ISSUES with a CRITICO line on every round
 //   [[audit-medio]]         -> ISSUES with only a MEDIO line (non-blocking)
 //   [[audit-write]]         -> tries write_file pwned.txt (must be refused: read-only) -> PASS
+//   [[audit-mockup-once]]   -> round 1: a [MOCKUP] row under "Verdetto: PASS" (must still block); round 2+: PASS
+//   [[audit-mockup-always]] -> [MOCKUP] + [MANCANTE] rows under "Verdetto: PASS" on every round
+//   [[audit-legacy]]        -> legacy "## Verdetto: PASS" WITHOUT the coverage section (also on the reformat request)
 // Anti-stub gate:
 //   [[write-stub]]          -> write_file src/calc.ts with `throw new Error("not implemented")` -> text; after the STUB
 //                              gate prompt: write_file src/calc.ts fully implemented -> text
@@ -61,9 +66,17 @@ const MODEL_ALIAS = 'qwen4-mock';
 const N_CTX = 16384;
 const GOAL_COMPLETE = '<!-- GOAL_COMPLETE -->';
 const AUDITOR_MARKER = 'REVISORE FRESH-EYES';
-const AUDIT_PASS = '## Verdetto: PASS\nNessun problema concreto nelle righe lette (mock).';
-const AUDIT_CRITICO = '## Verdetto: ISSUES\n- CRITICO · goal.c:1 · MOCK-AUDIT-BUG: valore di ritorno errato · fix: restituire 0';
-const AUDIT_MEDIO = '## Verdetto: ISSUES\n- MEDIO · goal.c:1 · nome poco chiaro (non bloccante)';
+const COVERAGE_OK = '## Copertura Requisiti\n- [IMPLEMENTATO] · requisito principale dell’obiettivo · goal.txt:1 · effetto reale verificato (mock)';
+const AUDIT_LEGACY_PASS = '## Verdetto: PASS\nNessun problema concreto nelle righe lette (mock).';
+const AUDIT_PASS = `${COVERAGE_OK}\n${AUDIT_LEGACY_PASS}`;
+const AUDIT_CRITICO = `${COVERAGE_OK}\n## Verdetto: ISSUES\n- CRITICO · goal.c:1 · MOCK-AUDIT-BUG: valore di ritorno errato · fix: restituire 0`;
+const AUDIT_MEDIO = `${COVERAGE_OK}\n## Verdetto: ISSUES\n- MEDIO · goal.c:1 · nome poco chiaro (non bloccante)`;
+const AUDIT_MOCKUP =
+  '## Copertura Requisiti\n- [IMPLEMENTATO] · creare il file richiesto · goal.txt:1 · presente\n' +
+  '- [MOCKUP] · MOCK-REQ-STATO lettura reale dello stato del dispositivo · goal.txt:1 · restituisce dati fittizi locali\n## Verdetto: PASS';
+const AUDIT_MOCKUP_MISSING = `${AUDIT_MOCKUP.replace('## Verdetto: PASS', '')}- [MANCANTE] · MOCK-REQ-EXPORT esportazione del report · assente · nessuna implementazione\n## Verdetto: PASS`;
+const ADAPTER_C =
+  'struct frame {\n  int len;\n};\n\nint read_frame(struct frame *f, unsigned char *buf, int len) {\n  int n = len < f->len ? len : f->len;\n  for (int i = 0; i < n; i++) buf[i] = (unsigned char)i;\n  return n;\n}\n';
 const STUB_C = 'int add(int a, int b) {\n  // TODO: implement\n  return 0;\n}\n';
 const STUB_C_FULL = 'int add(int a, int b) {\n  return a + b;\n}\n';
 const STUB_TS = 'export function add(a: number, b: number): number {\n  throw new Error("not implemented");\n}\n';
@@ -101,7 +114,8 @@ function plan(body) {
 
   if (!hasTools) {
     if (textOf(messages.find((m) => m.role === 'system')).includes(AUDITOR_MARKER)) {
-      return { reasoning, text: AUDIT_PASS };
+      // forced final step / reformat request of the reviewer (no tools offered)
+      return { reasoning, text: textOf(messages[1]).includes('[[audit-legacy]]') ? AUDIT_LEGACY_PASS : AUDIT_PASS };
     }
     if (textOf(messages.find((m) => m.role === 'system')).includes('ESPLORATORE')) {
       return { reasoning, text: EXPLORER_REPORT('REPORT-FORZATO (limite di passi raggiunto)') };
@@ -146,6 +160,9 @@ function plan(body) {
       return done(AUDIT_PASS);
     }
     if (user.includes('[[audit-medio]]')) return done(AUDIT_MEDIO);
+    if (user.includes('[[audit-legacy]]')) return done(AUDIT_LEGACY_PASS);
+    if (user.includes('[[audit-mockup-always]]')) return done(AUDIT_MOCKUP_MISSING);
+    if (user.includes('[[audit-mockup-once]]')) return done(round === 1 ? AUDIT_MOCKUP : AUDIT_PASS);
     const issues = user.includes('[[audit-issues-always]]') || (user.includes('[[audit-issues-once]]') && round === 1);
     if (issues) {
       if (steps === 0) return nativeCall('read_file', { path: 'goal.c' });
@@ -180,7 +197,7 @@ function plan(body) {
   }
 
   if (user.includes('[[long-turn]]')) {
-    if (steps < 45) return { ...nativeCall('list_dir', { path: '.' }), delayMs: 0 };
+    if (steps < 45) return { ...nativeCall('search_files', { pattern: `probe_${steps}` }), delayMs: 0 };
     return done('45 round completati');
   }
   if (user.includes('[[same-error]]')) return { ...nativeCall('read_file', { path: 'absent.txt' }), delayMs: 0 };
@@ -254,6 +271,7 @@ function plan(body) {
         ],
       });
     }
+    if (steps === 1 && user.includes('[[goal-code]]')) return nativeCall('write_file', { path: 'src/net/adapter.c', content: ADAPTER_C });
     if (steps === 1) return nativeCall('write_file', { path: 'goal.txt', content: 'goal reached\n' });
     return done(`Ho creato goal.txt con il contenuto richiesto. ${GOAL_COMPLETE}`);
   }

@@ -2,7 +2,16 @@
 // + soft per-phase reasoning budget on thinking steps, and ZERO logit penalties (no DRY / presence / repeat) anywhere.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { resetReasoningSupport, streamChat } from '../src/main/agent/llm-client';
-import { buildGoalAuditPrompt, buildSystemPrompt, buildVerificationGatePrompt, GOAL_COMPLETE, VERIFICATION_GATE_MARKER } from '../src/main/agent/prompts';
+import {
+  buildGoalAuditPrompt,
+  buildGoalContinuePrompt,
+  buildGoalStartPrompt,
+  buildSystemPrompt,
+  buildVerificationGatePrompt,
+  GOAL_BLOCKED,
+  GOAL_COMPLETE,
+  VERIFICATION_GATE_MARKER,
+} from '../src/main/agent/prompts';
 import { DEEP_REASONING_BUDGET, DEFAULT_REASONING_BUDGET_MESSAGE } from '../src/main/agent/sampling';
 import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
 import { startScriptedMock, type ScriptedMock } from './helpers/scripted-mock';
@@ -49,6 +58,80 @@ describe('self-review prompts', () => {
       expect(p).toContain('self-review del diff');
       expect(p).toContain('TESTING OBBLIGATORIO END-TO-END');
     }
+  });
+});
+
+describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)', () => {
+  it('the system prompt forbids scope cuts and excuses, mockups/empty shells, and demands research-before-code and core before GUI', () => {
+    for (const mode of ['code', 'goal', 'no-question', 'debug', 'boost'] as const) {
+      const p = buildSystemPrompt({ mode, workspace: 'C:\\ws' });
+      expect(p).toContain('DIVIETO ASSOLUTO DI SEMPLIFICAZIONI, RIDUZIONE SCOPE O SCUSE');
+      expect(p).toMatch(/tagliare in anticipo requisiti o moduli richiesti per «sicurezza», «stabilità» o «complessità»/);
+      expect(p).toMatch(/NON sostituirlo con un mockup/);
+      expect(p).toContain(GOAL_BLOCKED);
+      expect(p).toContain('RESEARCH-BEFORE-CODE');
+      expect(p).toMatch(/kernel\/OS\/driver\/IOCTL\/protocolli\/SDK/);
+      expect(p).toMatch(/Vietato ripiegare sull’API più semplice/);
+      expect(p).toContain('VERTICAL SLICE — CORE REALE PRIMA DELLA GUI');
+      expect(p).toMatch(/UI\/wrapper solo per ultimi, sopra funzionalità reali già operative/);
+      expect(p).toContain('ZERO STUB E ZERO MOCKUP / GUSCI VUOTI');
+      expect(p).toMatch(/corpi no-op/);
+      expect(p).toMatch(/dati fittizi locali per la UI spacciati per implementazione reale/);
+      // rules 1–5 and their checked phrases are untouched, the rules stay in order
+      expect(p).toContain('Observe → Hypothesize → Inspect → Fix → Fast Verify');
+      const order = ['5. TESTING OBBLIGATORIO END-TO-END', '6. DIVIETO ASSOLUTO', '7. RESEARCH-BEFORE-CODE', '8. VERTICAL SLICE', '9. ZERO STUB'].map((t) => p.indexOf(t));
+      expect(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1]))).toBe(true);
+    }
+  });
+
+  it('the system prompt stays compact (no bloat): base prompt under 7600 chars in every mode', () => {
+    for (const mode of ['code', 'goal', 'no-question', 'plan', 'ask', 'review', 'debug', 'grill', 'boost'] as const) {
+      expect(buildSystemPrompt({ mode, workspace: 'C:\\ws' }).length).toBeLessThan(7600);
+    }
+  });
+
+  it('/goal start imposes the 4-step sequence: 1-to-1 requirement map, research, vertical slice, GOAL_BLOCKED instead of mockups', () => {
+    const p = buildGoalStartPrompt('integra driver, servizio e pannello di stato');
+    expect(p).toContain('OBIETTIVO /GOAL:\nintegra driver, servizio e pannello di stato');
+    const steps = ['1. MAPPA REQUISITI 1-A-1', '2. RICERCA TECNICA PRIMA DEL CODICE', '3. VERTICAL SLICE (CORE PRIMA DELLA GUI)', '4. ZERO SCORCIATOIE / ZERO MOCKUP'].map((t) => p.indexOf(t));
+    expect(steps.every((i, k) => i > 0 && (k === 0 || i > steps[k - 1]))).toBe(true);
+    expect(p).toMatch(/una voce `update_todo` per OGNI modulo\/funzione richiesta \(niente accorpamenti o tagli\)/);
+    expect(p).toMatch(/`web_search`\/`web_fetch`/);
+    expect(p).toMatch(/mai GUI su backend finto o vuoto/);
+    expect(p).toContain(`termina con \`${GOAL_BLOCKED}\``);
+    expect(p).toMatch(/mai dati fittizi né `<!-- GOAL_COMPLETE -->`/);
+    expect(p.length).toBeLessThan(900);
+  });
+
+  it('/goal continue works on the next in_progress/pending item and completes only when every item has a real verified effect', () => {
+    const p = buildGoalContinuePrompt('G', [
+      { id: '1', title: 'modulo di rete', status: 'done' },
+      { id: '2', title: 'pannello di stato', status: 'pending' },
+    ]);
+    expect(p.startsWith('Continua autonomamente verso il completamento')).toBe(true);
+    expect(p).toContain('- [pending] pannello di stato');
+    expect(p).toMatch(/prossima voce `in_progress`\/`pending` con implementazione reale \(niente mockup o scorciatoie\)/);
+    expect(p).toContain(`Termina con \`${GOAL_COMPLETE}\` solo quando OGNI voce ha un effetto reale verificato`);
+  });
+
+  it('/goal self-audit checks every requirement 1-to-1 with file:line, end-to-end wiring and a real effect, GOAL_BLOCKED over false completion', () => {
+    const audit = buildGoalAuditPrompt('obiettivo X');
+    expect(audit.startsWith('AUDIT OBBLIGATORIO DI COMPLETAMENTO /GOAL:')).toBe(true);
+    expect(audit).toMatch(/Verifica 1-a-1 OGNI requisito dell’obiettivo con `file:riga` reali/);
+    expect(audit).toMatch(/ridotto per «sicurezza\/stabilità» o sostituito da un mockup\/simulatore/);
+    expect(audit).toMatch(/wiring end-to-end \(entrypoint\/UI → logica → API\/buffer\/stato reale\)/);
+    expect(audit).toMatch(/effetto osservabile/);
+    expect(audit).toMatch(/compilare o aprire una GUI non basta/);
+    expect(audit).toContain(`termina con \`${GOAL_BLOCKED}\``);
+    // GOAL_BLOCKED (honest stop) comes before the only GOAL_COMPLETE, which stays the last step
+    expect(audit.indexOf(GOAL_BLOCKED)).toBeLessThan(audit.indexOf(GOAL_COMPLETE));
+    expect(audit.indexOf(GOAL_COMPLETE)).toBe(audit.lastIndexOf(GOAL_COMPLETE));
+  });
+
+  it('the verification gate tests the real effect and looks for mockups / no-op bodies, not only `// ...`', () => {
+    const gate = buildVerificationGatePrompt(['src/core/service.c'], false);
+    expect(gate).toMatch(/eserciti l’effetto reale della logica modificata \(non solo compilazione o UI fittizia\)/);
+    expect(gate).toMatch(/segnaposto tipo `\/\/ \.\.\.`, corpi no-op o mockup/);
   });
 });
 

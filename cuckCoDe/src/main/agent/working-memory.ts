@@ -27,6 +27,15 @@ const MAX_FAILED = 8;
 const MAX_VERIFIED = 4;
 const MAX_SESSION_FACTS = 8;
 const MAX_CONSTRAINTS = 6;
+const GOAL_TEXT_MAX = 450;
+const GOAL_OPEN_ITEMS_MAX = 10;
+const GOAL_ITEM_MAX = 90;
+
+/** Active /goal contract anchored in working memory so the requirements survive every context compaction. */
+export interface GoalContract {
+  goal: string;
+  openItems: string[];
+}
 
 function clip(s: string, max: number): string {
   const t = s.replace(/\s+/g, ' ').trim();
@@ -131,6 +140,7 @@ export class SessionWorkingMemory {
   private learned: SessionFactNote[] = [];
   private constraints: string[] = [];
   private editedFiles = new Map<string, { added: number; deleted: number }>();
+  private goalContract: GoalContract | null = null;
 
   reset(): void {
     this.failed.clear();
@@ -139,6 +149,33 @@ export class SessionWorkingMemory {
     this.learned = [];
     this.constraints = [];
     this.editedFiles.clear();
+    this.goalContract = null;
+  }
+
+  /**
+   * Anchors the active /goal (clipped) and its still-open checklist items (status !== 'done'), rendered at the top of
+   * the working-memory block and of the compaction notes. Call again after every checklist update.
+   */
+  setGoalContract(goal: string, todos: ReadonlyArray<{ title: string; status: string }> = []): void {
+    const text = clip(String(goal ?? ''), GOAL_TEXT_MAX);
+    if (!text) {
+      this.goalContract = null;
+      return;
+    }
+    const openItems = todos
+      .filter((t) => t.status !== 'done')
+      .map((t) => clip(String(t.title ?? ''), GOAL_ITEM_MAX))
+      .filter(Boolean)
+      .slice(0, GOAL_OPEN_ITEMS_MAX);
+    this.goalContract = { goal: text, openItems };
+  }
+
+  clearGoalContract(): void {
+    this.goalContract = null;
+  }
+
+  getGoalContract(): GoalContract | null {
+    return this.goalContract ? { goal: this.goalContract.goal, openItems: [...this.goalContract.openItems] } : null;
   }
 
   recordEdit(filePath: string, added = 0, deleted = 0): void {
@@ -199,7 +236,9 @@ export class SessionWorkingMemory {
 
   /** Rebuilds working memory deterministically when resuming a saved chat from disk. */
   hydrateFromUi(ui: readonly UiMessage[]): void {
+    const contract = this.goalContract; // the active /goal contract is runner state, not derived from the UI
     this.reset();
+    this.goalContract = contract;
     for (const m of ui) {
       if (m.kind === 'user') {
         for (const r of extractExplicitUserRules((m as UserMessage).text)) {
@@ -226,6 +265,10 @@ export class SessionWorkingMemory {
   /** Compact block injected transiently on the latest user turn (~100–250 tokens). Empty when nothing tracked yet. */
   renderPromptBlock(): string {
     const lines: string[] = [];
+    if (this.goalContract) {
+      lines.push(`Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): ${this.goalContract.goal}`);
+      if (this.goalContract.openItems.length > 0) lines.push(`Requisiti ancora aperti: ${this.goalContract.openItems.join(' · ')}`);
+    }
     if (this.editedFiles.size > 0) {
       const files = [...this.editedFiles.entries()]
         .slice(-10)
@@ -265,6 +308,10 @@ export class SessionWorkingMemory {
   /** Compact notes appended to compaction summaries so long multi-compaction debug loops never lose state. */
   renderCompactionNotes(): string {
     const parts: string[] = [];
+    if (this.goalContract) {
+      parts.push(`Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): ${this.goalContract.goal}`);
+      if (this.goalContract.openItems.length > 0) parts.push(`Requisiti ancora aperti: ${this.goalContract.openItems.join(' | ')}`);
+    }
     if (this.editedFiles.size > 0) {
       parts.push(`File modificati: ${[...this.editedFiles.keys()].slice(-12).join(', ')}`);
     }

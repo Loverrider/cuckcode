@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { normalizeCommandTarget, semanticFailureSignature } from '../src/main/agent/agent-runner';
+import { canonicalReadCallKey, normalizeCommandTarget, semanticFailureSignature } from '../src/main/agent/agent-runner';
 import { buildSystemPrompt, buildVerificationGatePrompt, VERIFICATION_GATE_MARKER } from '../src/main/agent/prompts';
 import { runPowerShell } from '../src/main/agent/shell';
 import { executeTool, getToolSchemas } from '../src/main/agent/tools';
@@ -593,5 +593,98 @@ describe('prompts.ts debugging/non-interactive rules and settings-store.ts timeo
     expect(gate).toMatch(/15–30s/);
     expect(gate).toContain('echo X | file.bat');
     expect(gate).toMatch(/NON alzare `timeout_sec`/i);
+  });
+});
+
+// ---------------------------------------------------------------- 6. duplicate read-only tool loop guard
+describe('agent-runner duplicate read-only tool loop guard', () => {
+  it('canonicalReadCallKey normalizes key order, whitespace and Windows path separators/case', () => {
+    const a = canonicalReadCallKey('search_files', { path: 'C:\\Work\\Include', pattern: ' rdseed64_step ' });
+    const b = canonicalReadCallKey('search_files', { pattern: 'rdseed64_step', path: 'c:/work/include', glob: '' });
+    expect(a).toBe(b);
+    const c = canonicalReadCallKey('search_files', { pattern: 'rdrand64_step', path: 'c:/work/include' });
+    expect(a).not.toBe(c);
+  });
+
+  it('short-circuits a repeated search_files in 0ms, steers in-band, and allows re-reading after edit_file', async () => {
+    const mock = await startScriptedMock((req, idx) => {
+      if (idx === 0) return { toolCalls: [{ name: 'search_files', args: { pattern: 'MAGIC_VAL' } }] };
+      if (idx === 1) return { toolCalls: [{ name: 'search_files', args: { pattern: 'MAGIC_VAL' } }] };
+      if (idx === 2) {
+        // The model must have received the 0ms loop-break steering message on the previous round.
+        const lastTool = String(req.messages.filter((m) => m.role === 'tool').at(-1)?.content ?? '');
+        expect(lastTool).toContain('[LETTURA GIÀ ESEGUITA (0 ms) — LOOP INTERROTTO]');
+        return { toolCalls: [{ name: 'edit_file', args: { path: 'sample.txt', old_string: 'MAGIC_VAL=1', new_string: 'MAGIC_VAL=2' } }] };
+      }
+      if (idx === 3) {
+        // After editing a file, re-running the exact same search_files is allowed again.
+        return { toolCalls: [{ name: 'search_files', args: { pattern: 'MAGIC_VAL' } }] };
+      }
+      return { text: 'Aggiornato MAGIC_VAL e verificato.' };
+    });
+    mocks.push(mock);
+
+    const h = createHarness(mock);
+    harnesses.push(h);
+    fs.writeFileSync(path.join(h.root, 'sample.txt'), 'MAGIC_VAL=1\n');
+
+    await h.runner.submit('cerca MAGIC_VAL e aggiornalo');
+    const tools = h.tools();
+    expect(tools).toHaveLength(4);
+    expect(tools[0]).toMatchObject({ tool: 'search_files', status: 'done' });
+    expect(tools[1]).toMatchObject({ tool: 'search_files', status: 'error', durationMs: 0 });
+    expect(tools[2]).toMatchObject({ tool: 'edit_file', status: 'done' });
+    expect(tools[3]).toMatchObject({ tool: 'search_files', status: 'done' });
+    expect(tools[3].output).toContain('MAGIC_VAL=2');
+    expect(h.assistants().at(-1)?.text).toContain('Aggiornato MAGIC_VAL');
+  });
+
+  it('hard-stops an infinite identical search_files loop instead of repeating hundreds of times', async () => {
+    const mock = await startScriptedMock(() => ({
+      toolCalls: [{ name: 'search_files', args: { pattern: 'MAGIC_VAL' } }],
+    }));
+    mocks.push(mock);
+
+    const h = createHarness(mock);
+    harnesses.push(h);
+    fs.writeFileSync(path.join(h.root, 'sample.txt'), 'MAGIC_VAL=1\n');
+
+    await h.runner.submit('cerca MAGIC_VAL');
+    // 1 real call + 3 consecutive 0ms short-circuits -> clean turn stop
+    expect(h.tools()).toHaveLength(4);
+    expect(h.tools()[0].status).toBe('done');
+    expect(h.tools().slice(1).every((t) => t.status === 'error' && t.durationMs === 0)).toBe(true);
+    expect(h.messages().at(-1)).toMatchObject({
+      kind: 'system',
+      level: 'error',
+      text: expect.stringContaining('stesse chiamate in lettura'),
+    });
+  });
+
+  it('hard-stops an alternating A -> B -> A -> B -> A read-only loop even across read-only shell probes', async () => {
+    const mock = await startScriptedMock((_req, idx) => {
+      if (idx === 0) return { toolCalls: [{ name: 'search_files', args: { pattern: 'ALPHA' } }] };
+      if (idx === 1) return { toolCalls: [{ name: 'search_files', args: { pattern: 'BETA' } }] };
+      // Read-only shell probe between reads must NOT clear the read-call cache.
+      if (idx === 2) return { toolCalls: [{ name: 'run_command', args: { command: 'Get-ChildItem' } }] };
+      if (idx % 2 === 1) return { toolCalls: [{ name: 'search_files', args: { pattern: 'ALPHA' } }] };
+      return { toolCalls: [{ name: 'search_files', args: { pattern: 'BETA' } }] };
+    });
+    mocks.push(mock);
+
+    const h = createHarness(mock);
+    harnesses.push(h);
+    fs.writeFileSync(path.join(h.root, 'sample.txt'), 'ALPHA\nBETA\n');
+
+    await h.runner.submit('esplora ALPHA e BETA');
+    // 0: ALPHA (done), 1: BETA (done), 2: Get-ChildItem (done), 3: ALPHA (dup #1), 4: BETA (dup #2), 5: ALPHA (dup #3 -> stop)
+    expect(h.tools()).toHaveLength(6);
+    expect(h.tools().slice(0, 3).every((t) => t.status === 'done')).toBe(true);
+    expect(h.tools().slice(3).every((t) => t.status === 'error' && t.durationMs === 0)).toBe(true);
+    expect(h.messages().at(-1)).toMatchObject({
+      kind: 'system',
+      level: 'error',
+      text: expect.stringContaining('stesse chiamate in lettura'),
+    });
   });
 });

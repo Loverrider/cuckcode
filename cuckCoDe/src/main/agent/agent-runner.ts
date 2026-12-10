@@ -64,6 +64,7 @@ import {
   AUDITOR_MAX_ROUNDS,
   buildAuditFixPrompt,
   buildStubGatePrompt,
+  buildSymbolIndex,
   formatAuditResult,
   formatStubHits,
   runFreshEyesAudit,
@@ -146,6 +147,8 @@ interface TurnToolState {
   readonly readOnly: boolean;
   hasEditedCode: boolean;
   readonly timedOutTargetsSinceEdit: Set<string>;
+  /** Pure read-only tool calls already completed since the last file edit, non-read-only command, or compaction. */
+  readonly seenReadCalls: Map<string, number>;
   probesSinceEdit: number;
   lastCmdErrKey: string;
   sameCmdErrStreak: number;
@@ -153,6 +156,42 @@ interface TurnToolState {
   todoUpdatedThisTurn: boolean;
   staleTodoNudges: number;
   createTodoNudged: boolean;
+}
+
+const REPEAT_GUARD_READ_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'list_dir',
+  'search_files',
+  'git_status',
+  'git_diff',
+  'web_search',
+  'web_fetch',
+  'vault_search',
+  'vault_read',
+  'memory_search',
+  'memory_list_chats',
+  'memory_read_chat',
+  'delegate_explore',
+]);
+
+const PATH_ARG_KEYS: ReadonlySet<string> = new Set(['path', 'dir', 'file']);
+
+/** Canonical key for deduplicating repeated pure read-only tool calls within the same unchanged workspace state. */
+export function canonicalReadCallKey(name: string, args: Record<string, unknown>): string {
+  const keys = Object.keys(args)
+    .filter((k) => args[k] !== undefined && args[k] !== null && args[k] !== '')
+    .sort();
+  const norm: Record<string, unknown> = {};
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      norm[k] = PATH_ARG_KEYS.has(k) ? canonicalizeTargetPath(trimmed) : trimmed;
+    } else {
+      norm[k] = v;
+    }
+  }
+  return `${name}:${JSON.stringify(norm)}`;
 }
 
 function isCodeFilePath(filePath: string | null | undefined): boolean {
@@ -1114,6 +1153,8 @@ export class AgentRunner {
         startedAt: Date.now(),
       };
       this.state.goal = goal;
+      // Anchor the goal + its open requirements in working memory: they survive every compaction of the context.
+      this.workingMemory.setGoalContract(goalText, this.state.todos);
       this.refreshContext(); // the /goal compaction threshold applies from the first state update
       this.emitState();
 
@@ -1123,6 +1164,8 @@ export class AgentRunner {
       /** The next turn fixes the issues of a refused Fresh-Eyes audit: its GOAL_COMPLETE goes straight back to the auditor. */
       let nextIsAuditFix = false;
       let auditorRounds = 0;
+      /** Why the last Fresh-Eyes round refused GOAL_COMPLETE (null once a round passes): guards the round limit. */
+      let lastAuditBlockingReason: string | null = null;
       let finalPhase: GoalPhase = 'max_cycles';
 
       try {
@@ -1155,16 +1198,23 @@ export class AgentRunner {
           if (out.text.includes(GOAL_COMPLETE)) {
             if (wasAudit || wasAuditFix) {
               // Fresh-Eyes gate: deterministic stub scan + isolated read-only reviewer before accepting GOAL_COMPLETE.
-              const gate = await this.freshEyesGate(goalText, auditorRounds + 1, signal);
+              const gate = await this.freshEyesGate(goalText, auditorRounds + 1, signal, lastAuditBlockingReason);
               if (signal.aborted) {
                 finalPhase = 'stopped';
                 break;
               }
-              if (gate.accept) {
+              if (gate.outcome === 'accept') {
+                lastAuditBlockingReason = null;
                 finalPhase = 'done';
                 break;
               }
+              if (gate.outcome === 'reject') {
+                // Round limit reached with real blockers left: the goal is NOT complete, never report it as done.
+                finalPhase = 'blocked';
+                break;
+              }
               auditorRounds++;
+              lastAuditBlockingReason = gate.reason;
               nextIsAudit = false;
               nextIsAuditFix = true;
               prompt = gate.prompt;
@@ -1181,6 +1231,7 @@ export class AgentRunner {
         }
       } finally {
         goal.phase = signal.aborted && finalPhase === 'max_cycles' ? 'stopped' : finalPhase;
+        this.workingMemory.clearGoalContract();
         this.state.mode = 'code';
         this.state.activeCommand = null;
         this.goalNote = null;
@@ -1423,6 +1474,7 @@ export class AgentRunner {
     let lastChunk = '';
     let lastFailure = '';
     let identicalFailures = 0;
+    let duplicateReadStreak = 0;
     let hadTimeoutOnTurn = false;
     const touchedCodeFiles = new Set<string>();
     let verifiedAfterLastEdit = false;
@@ -1435,6 +1487,7 @@ export class AgentRunner {
       readOnly,
       hasEditedCode: false,
       timedOutTargetsSinceEdit: new Set<string>(),
+      seenReadCalls: new Map<string, number>(),
       probesSinceEdit: 0,
       lastCmdErrKey: '',
       sameCmdErrStreak: 0,
@@ -1446,7 +1499,10 @@ export class AgentRunner {
     try {
       for (;;) {
         if (signal.aborted) return { text: finalText, aborted: true, failed: false };
-        await this.compact(false, signal);
+        if (await this.compact(false, signal)) {
+          // After context compaction, earlier read outputs may have been archived, so allow one fresh re-read.
+          turnToolState.seenReadCalls.clear();
+        }
 
         const plan = decideStepThinking(
           { ...thinkInput, think: this.state.think },
@@ -1547,6 +1603,7 @@ export class AgentRunner {
         let roundFailed = false;
         let roundReadCode = false;
         let roundEdited = false;
+        let roundDuplicateReads = 0;
         for (let i = 0; i < gen.calls.length; i++) {
           if (signal.aborted) {
             for (const rest of gen.calls.slice(i)) this.pushToolResult(rest, 'Interrotto dall’utente prima dell’esecuzione.');
@@ -1558,6 +1615,8 @@ export class AgentRunner {
           if (outcome.failure != null || outcome.syntaxErrors) roundFailed = true;
           if (outcome.readCode) roundReadCode = true;
           if (outcome.editedFile) roundEdited = true;
+          if (outcome.duplicateRead) roundDuplicateReads++;
+          if (outcome.invalidatedReads) turnToolState.seenReadCalls.clear();
           if (outcome.editedFile) {
             // Any file edit unlocks previously timed-out targets and resets probe/error streaks so the agent can test its fix.
             turnToolState.timedOutTargetsSinceEdit.clear();
@@ -1589,6 +1648,10 @@ export class AgentRunner {
         if (badJsonStreak > MAX_JSON_RETRIES) {
           this.addSystem('error', 'Il modello ha prodotto più volte argomenti JSON non validi: turno interrotto.');
           return { text: finalText, aborted: false, failed: true };
+        }
+        duplicateReadStreak = gen.calls.length > 0 && roundDuplicateReads === gen.calls.length ? duplicateReadStreak + 1 : 0;
+        if (duplicateReadStreak >= 3) {
+          throw new Error('Il modello ha ripetuto le stesse chiamate in lettura senza fare progressi: turno interrotto.');
         }
         // Only hard-stop pure non-shell tool loops (e.g. reading the same missing file 3x in a row).
         // Never kill turns or overnight /goal runs over run_command timeouts or debugging errors: steer in-band instead.
@@ -1835,6 +1898,10 @@ export class AgentRunner {
     readCode?: boolean;
     /** The automatic syntax diagnostics of edit_file/write_file found errors. */
     syntaxErrors?: boolean;
+    /** Pure read-only call skipped at 0 ms because the identical call already succeeded with unchanged state. */
+    duplicateRead?: boolean;
+    /** Workspace or command state changed, invalidating cached read-call deduplication. */
+    invalidatedReads?: boolean;
   }> {
     const settings = this.opts.getSettings();
     const mode = this.state.mode;
@@ -1904,6 +1971,28 @@ export class AgentRunner {
         const early = finishEarly('error', msg);
         return { ...early, commandVerified: false, commandTimedOut: false, commandTarget: target };
       }
+    }
+
+    // Soft 0 ms short-circuit: break few-shot copying loops where the model repeats the exact same read-only
+    // tool call (e.g. search_files / read_file) with unchanged files and gets trapped emitting it forever.
+    const readCallKey = !mutating && REPEAT_GUARD_READ_TOOLS.has(call.name) ? canonicalReadCallKey(call.name, args) : null;
+    if (readCallKey && turnState.seenReadCalls.has(readCallKey)) {
+      const seenCount = (turnState.seenReadCalls.get(readCallKey) ?? 1) + 1;
+      turnState.seenReadCalls.set(readCallKey, seenCount);
+      const msg = turnState.readOnly
+        ? [
+            '[LETTURA GIÀ ESEGUITA (0 ms) — NON RIPETERE]',
+            `Hai già chiamato \`${call.name}\` con questi identici argomenti in questo turno (${seenCount}ª volta): il risultato è già nei messaggi qui sopra.`,
+            'NON ripetere questa chiamata: usa i dati già raccolti per ispezionare un file/pattern diverso oppure scrivi la risposta finale.',
+          ].join('\n')
+        : [
+            '[LETTURA GIÀ ESEGUITA (0 ms) — LOOP INTERROTTO]',
+            `Hai già chiamato \`${call.name}\` con questi identici argomenti in questo turno (${seenCount}ª volta) e nessun file è cambiato nel frattempo: il risultato è già nei messaggi qui sopra.`,
+            'NON ripetere questa chiamata: ragiona nel <think> sui dati già ottenuti e fai ORA il passo successivo concreto (modifica il file con `edit_file`/`write_file`, esegui la build/test con `run_command`, oppure leggi/cerca un file o pattern DIVERSO).',
+          ].join('\n');
+      card.durationMs = 0;
+      const early = finishEarly('error', msg);
+      return { ...early, duplicateRead: true };
     }
 
     const effectiveRoot = root ?? os.homedir();
@@ -2038,6 +2127,9 @@ export class AgentRunner {
     } else if (call.name === 'update_todo' && res.status === 'done') {
       turnState.progressSinceTodo = 0;
       turnState.todoUpdatedThisTurn = true;
+      if (this.state.goal && (this.state.goal.phase === 'working' || this.state.goal.phase === 'audit')) {
+        this.workingMemory.setGoalContract(this.state.goal.text, this.state.todos);
+      }
     } else if (call.name === 'memory_save' && res.status === 'done') {
       const txt = typeof args.text === 'string' ? args.text : '';
       const cat = typeof args.category === 'string' ? (args.category as import('../../shared/types').MemoryCategory) : 'fact';
@@ -2060,6 +2152,10 @@ export class AgentRunner {
       }
     }
 
+    if (readCallKey && res.status === 'done') turnState.seenReadCalls.set(readCallKey, 1);
+    const invalidatedReads =
+      Boolean(editedFile) || (mutating && res.status === 'done') || (call.name === 'run_command' && !isReadOnlyCommand(command));
+
     this.updateUi(card.id, {
       status: res.status,
       output: truncateMiddle(output, TOOL_PREVIEW_CHARS),
@@ -2080,6 +2176,7 @@ export class AgentRunner {
       commandTarget,
       readCode,
       syntaxErrors,
+      invalidatedReads,
     };
   }
 
@@ -2170,23 +2267,31 @@ export class AgentRunner {
 
   /**
    * Fresh-Eyes gate run before /goal accepts GOAL_COMPLETE: deterministic stub scan of the goal's change set + an
-   * isolated read-only reviewer that sees ONLY the goal, files + diff, real build/test outcomes and stub hits.
-   * CRITICO/ALTO issues (or stubs) refuse the completion and return the fix prompt for the coder (max
-   * AUDITOR_MAX_ROUNDS reviewer rounds per goal). Reviewer infrastructure errors never block the goal.
+   * isolated read-only reviewer that sees ONLY the goal, the tracked checklist, files + symbol index + diff, real
+   * build/test outcomes and stub hits, and must write a 1-to-1 requirement-coverage matrix.
+   * - accept: no stubs and the reviewer found nothing blocking (or the reviewer itself failed: infrastructure errors
+   *   never block the goal while no stubs are left).
+   * - retry: CRITICO/ALTO issues, PARZIALE/MOCKUP/MANCANTE requirements or stubs → fix prompt for the coder.
+   * - reject: still blocking at round AUDITOR_MAX_ROUNDS (no pointless extra fix round): the goal ends `blocked`, never
+   *   a false `done`.
    */
-  private async freshEyesGate(goalText: string, round: number, signal: AbortSignal): Promise<{ accept: true } | { accept: false; prompt: string }> {
+  private async freshEyesGate(
+    goalText: string,
+    round: number,
+    signal: AbortSignal,
+    lastBlockingReason: string | null = null,
+  ): Promise<{ outcome: 'accept' } | { outcome: 'retry'; prompt: string; reason: string } | { outcome: 'reject'; reason: string }> {
     const settings = this.opts.getSettings();
     const root = this.opts.getRoot() ?? '';
     const files = [...this.editBaseline.keys()];
     const stubHits: StubHit[] = scanForStubs(root, files, { baseline: this.editBaseline });
     if (round > AUDITOR_MAX_ROUNDS) {
-      if (stubHits.length > 0) {
-        this.addSystem('warn', `Fresh-Eyes Audit: round esauriti (${AUDITOR_MAX_ROUNDS}); restano segnaposto da verificare a mano:\n${formatStubHits(stubHits, 8)}`);
-      }
-      return { accept: true };
+      // Defensive: the runner never asks for more rounds (the last one rejects), but never accept open blockers here.
+      if (stubHits.length === 0 && !lastBlockingReason) return { outcome: 'accept' };
+      return this.rejectGoalCompletion([lastBlockingReason ?? '', stubHits.length ? `${stubHits.length} segnaposto/mockup nel codice:\n${formatStubHits(stubHits, 8)}` : ''].filter(Boolean).join('\n'));
     }
     const runReviewer = settings.goalFreshEyesAudit !== false;
-    if (!runReviewer && stubHits.length === 0) return { accept: true };
+    if (!runReviewer && stubHits.length === 0) return { outcome: 'accept' };
 
     const card: ToolMessage = {
       id: randomUUID(),
@@ -2216,6 +2321,10 @@ export class AgentRunner {
           diff: await this.buildAuditDiff(files),
           commands: this.recentCommands,
           stubHits,
+          todos: this.state.todos.map((t) => ({ title: t.title, status: t.status })),
+          symbolIndex: buildSymbolIndex(root, files),
+          // A change set without the coverage matrix is not a trustworthy PASS (one reformat request, then blocking).
+          requireCoverage: files.length > 0,
           baseUrl: this.opts.serverUrl(),
           model: this.opts.getModelAlias?.() ?? null,
           nCtx: this.opts.getNCtx(),
@@ -2232,14 +2341,16 @@ export class AgentRunner {
       } catch (err) {
         if (isAbort(err, signal)) {
           this.updateUi(card.id, { status: 'error', output: 'Audit interrotto dall’utente.', durationMs: Date.now() - started });
-          return { accept: true };
+          return { outcome: 'accept' };
         }
         result = null;
         progress.push(`Errore del revisore: ${(err as Error).message}`);
       }
     }
-    const reviewerFailed = runReviewer && (!result || result.stopReason === 'error');
+    // An unreadable report (no verdict, no coverage, no issues) is a reviewer failure, not evidence about the code.
+    const reviewerFailed = runReviewer && (!result || result.stopReason === 'error' || (result.verdict === 'UNKNOWN' && !result.blocking));
     const blockingIssues = result?.issues.filter((i) => i.severity === 'CRITICO' || i.severity === 'ALTO') ?? [];
+    const uncovered = result?.coverage.filter((r) => r.status !== 'IMPLEMENTATO') ?? [];
     const blocked = stubHits.length > 0 || Boolean(result?.blocking);
     const report = [
       result ? formatAuditResult(result, round) : progress.join('\n'),
@@ -2247,16 +2358,29 @@ export class AgentRunner {
     ].join('');
     this.updateUi(card.id, { status: blocked ? 'error' : 'done', output: truncateMiddle(report, TOOL_PREVIEW_CHARS), durationMs: Date.now() - started });
     if (!blocked) {
-      if (reviewerFailed) this.addSystem('warn', 'Fresh-Eyes Audit non concluso (errore del revisore): completamento accettato sulla base dell’auto-audit.');
+      if (reviewerFailed) this.addSystem('warn', 'Fresh-Eyes Audit non concluso (errore o report illeggibile del revisore): completamento accettato sulla base dell’auto-audit.');
       else this.addSystem('info', `Fresh-Eyes Audit superato (round ${round}/${AUDITOR_MAX_ROUNDS}).`);
-      return { accept: true };
+      return { outcome: 'accept' };
     }
-    const reasons = [blockingIssues.length ? `${blockingIssues.length} problemi CRITICO/ALTO` : '', stubHits.length ? `${stubHits.length} segnaposto` : '']
+    const reasons = [
+      uncovered.length ? `${uncovered.length} requisiti ${[...new Set(uncovered.map((r) => r.status))].join('/')}` : '',
+      blockingIssues.filter((i) => i.source !== 'coverage').length ? `${blockingIssues.filter((i) => i.source !== 'coverage').length} problemi CRITICO/ALTO` : '',
+      result?.missingCoverageSection && result.blocking && !uncovered.length ? 'copertura dei requisiti non dimostrata' : '',
+      stubHits.length ? `${stubHits.length} segnaposto` : '',
+    ]
       .filter(Boolean)
       .join(' + ');
+    const detail = [
+      ...uncovered.slice(0, 10).map((r) => `- [${r.status}] ${r.requirement}${r.evidence ? ` · ${r.evidence}` : ''}`),
+      ...blockingIssues.filter((i) => i.source !== 'coverage' || !uncovered.length).slice(0, 8).map((i) => `- ${i.severity} · ${i.text}`),
+      ...(stubHits.length ? [formatStubHits(stubHits, 8)] : []),
+    ].join('\n');
+    const reason = `${reasons}${detail ? `\n${detail}` : ''}`;
+    if (round >= AUDITOR_MAX_ROUNDS) return this.rejectGoalCompletion(reason);
     this.addSystem('warn', `Fresh-Eyes Audit (round ${round}/${AUDITOR_MAX_ROUNDS}): GOAL_COMPLETE rifiutato (${reasons}). Il coder corregge, ricompila e verifica.`);
     return {
-      accept: false,
+      outcome: 'retry',
+      reason,
       prompt: buildAuditFixPrompt({
         goal: goalText,
         round,
@@ -2264,8 +2388,18 @@ export class AgentRunner {
         issues: result?.issues ?? [],
         stubHits,
         goalCompleteMarker: GOAL_COMPLETE,
+        coverage: result?.coverage,
       }),
     };
+  }
+
+  /** Final refusal of GOAL_COMPLETE once the Fresh-Eyes rounds are exhausted with real blockers still open. */
+  private rejectGoalCompletion(reason: string): { outcome: 'reject'; reason: string } {
+    this.addSystem(
+      'error',
+      `Fresh-Eyes Audit: round esauriti (${AUDITOR_MAX_ROUNDS}) con problemi ancora aperti — GOAL_COMPLETE rifiutato, il goal NON è completato (stato: blocked).\n${truncateMiddle(reason, 2400)}`,
+    );
+    return { outcome: 'reject', reason };
   }
 
   private waitApproval(id: string, signal: AbortSignal): Promise<ApprovalDecision> {

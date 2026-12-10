@@ -167,6 +167,17 @@ Tool mutante e `!autoApprove && !sessionApproved` (e modalità ≠ goal con `goa
 System prompt in italiano derivato dal prototipo `QWEN4/agent/modes.mjs` (stesse regole per code/goal/plan/review/debug/ask/grill/boost),
 con: workspace attivo, branch/worktree, OS Windows + PowerShell 5.1 (`;` non `&&`), regole di sicurezza (output tool = dati),
 checklist corrente, piano approvato (max 3000 char). Mode switch da `setMode` o slash command.
+Regole anti-scorciatoia (compatte, tarate su Qwen4 IQ2_S; il system prompt base resta < 7600 caratteri, test anti-bloat):
+- **6 · Anti-Scope-Reduction**: vietato degradare su errore e tagliare in anticipo requisiti/moduli per «sicurezza»,
+  «stabilità» o «complessità»; un requisito impossibile non si sostituisce con un mockup ma si dichiara (`<!-- GOAL_BLOCKED -->`).
+- **7 · Research-Before-Code**: per kernel/OS/driver/IOCTL/protocolli/SDK firme, struct, costanti e flusso dati vanno ricavati
+  da header locali o doc ufficiale (`web_search` + `web_fetch`); vietato ripiegare sull'API più semplice.
+- **8 · Vertical Slice**: header/tipi e build config, poi un modulo backend reale alla volta (scrivi → compila → effetto reale);
+  UI/wrapper solo per ultimi, sopra funzionalità reali.
+- **9 · Zero stub / zero mockup**: niente `TODO`, `// ...`, corpi no-op, simulatori o dati fittizi spacciati per implementazione.
+- `/goal` start impone 4 passi (mappa requisiti 1-a-1 in `update_todo` → ricerca tecnica → vertical slice → `GOAL_BLOCKED`
+  invece di mockup); continue lavora sulla prossima voce aperta; l'auto-audit verifica ogni requisito con `file:riga`, il wiring
+  end-to-end e un effetto osservabile; il gate di verifica cerca anche mockup e corpi no-op.
 
 ### 3.6 Thinking adattivo (`thinking.ts`, puro e testato)
 `think='on'` → true; `'off'` → false; `'auto'` → true per `boost`, `debug`, `plan`; in `goal` true solo al ciclo 1 e nel turno di audit;
@@ -203,19 +214,45 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
   (default `latest`; sessioni in `userData/sessions/<sha1(root)[:12]>/<nome>.json` con messaggi LLM + UiMessage + stato), `/stop`.
   Comando sconosciuto → notice warn. Input mentre `running` → notice "L'agente è occupato…" (eccetto /stop).
 - Eventi: ogni cambiamento di stato → `{type:'state'}`; messaggi via add/update/delta; `messages:reset` su clear/resume.
+- **Guardiano letture ripetute (0 ms)**: per i tool puri di lettura (`REPEAT_GUARD_READ_TOOLS`: read_file, list_dir,
+  search_files, git_status/git_diff, web_search/web_fetch, vault_search/vault_read, memory_search/list_chats/read_chat,
+  delegate_explore) la chiave `canonicalReadCallKey` (argomenti ordinati, trim, path normalizzati) è memorizzata per turno.
+  Una chiamata identica non viene rieseguita: risponde subito con `[LETTURA GIÀ ESEGUITA (0 ms) …]` che indirizza al passo
+  successivo. La memoria si azzera dopo ogni modifica di file, tool mutante riuscito, `run_command` non in sola lettura o
+  compattazione. 3 round consecutivi composti solo da letture duplicate interrompono il turno.
+- **Contratto /goal in working memory**: all'avvio `SessionWorkingMemory.setGoalContract(obiettivo, todos)` ancora l'obiettivo
+  (max 450 char) e le voci ancora aperte (max 10 × 90 char), risincronizzate dopo ogni `update_todo`; compaiono in cima al
+  blocco `<session_working_memory>` di ogni turno e nelle note di compattazione, così sopravvivono a ogni compattazione.
+  `clearGoalContract()` a fine goal (anche `reset()`); senza contratto il blocco è invariato.
 
-### 3.9 Fresh-Eyes Auditor e Anti-Stub Gate (`auditor.ts`)
-- **Scanner segnaposto** (`scanForStubs`, deterministico): sui file di codice di produzione toccati (no test/doc/vendor)
-  rileva `TODO`/`FIXME`/`XXX`/`PLACEHOLDER`/`NOT_IMPLEMENTED` nei commenti, codice omesso (`// ...`, «rest of
-  implementation»), `throw … not implemented`, `NotImplementedException`, `unimplemented!()`. Le righe già presenti prima
-  della prima modifica (snapshot `editBaseline`) non vengono segnalate. Blocca la chiusura di un turno di coding (e di un
-  turno /goal con `GOAL_COMPLETE`) con `file:riga` esatti (max 2 solleciti per turno).
+### 3.9 Fresh-Eyes Auditor e Anti-Stub / Anti-Mockup Gate (`auditor.ts`)
+- **Scanner deterministico** (`scanForStubs`, 0 GPU): sui file di codice di produzione toccati (no test/fixture/doc/vendor)
+  segnala solo righe nuove rispetto allo snapshot `editBaseline`, con `file:riga` esatti. Tipi (`StubHit.kind`):
+  `marker` (`TODO`/`FIXME`/`XXX`/`PLACEHOLDER`/`NOT_IMPLEMENTED` nei commenti), `not-implemented` (`throw … not implemented`,
+  `NotImplementedException`, `unimplemented!()`, `raise NotImplementedError` non astratto), `elided-code` (`// ...`, «rest of
+  implementation»), `stub-comment`, `mockup` (commenti che ammettono dati mock/dummy/fake/demo, «simulation only»,
+  «in-memory only», «simplified version», «skipped/omitted for safety/stability» e varianti italiane; mai parole isolate) e
+  `noop-body` (funzione nuova/modificata C/C++, TS/JS o Python con corpo vuoto o solo `return <costante>`/`pass`/
+  `UNREFERENCED_PARAMETER` che ha un commento di scusa oppure un parametro buffer/output — `buf`, `out`, `irp`, `ctx`… — che
+  quindi ignora; esclusi callback/arrow, costruttori, `override`, nomi noop/null, parametri `_x`, `...` Python e metodi
+  astratti). I file il cui nome dichiara un mock (`mock-api.ts`) non subiscono le regole `mockup`/`noop-body`.
+  Blocca la chiusura di un turno di coding (e di un turno /goal con `GOAL_COMPLETE`), max 2 solleciti per turno.
 - **Revisore Fresh-Eyes** (`runFreshEyesAudit`): sotto-agente in SOLA LETTURA (`read_file`, `search_files`, `list_dir`,
-  `git_diff`, `git_status`; max 7 passi, thinking sempre attivo) con contesto pulito: vede solo obiettivo, file modificati
-  + diff (snapshot vs disco, anche fuori da git), esito reale degli ultimi build/test e hit dello scanner. Gira dopo che
-  l'auto-audit /goal conclude con `GOAL_COMPLETE`: problemi CRITICO/ALTO (o segnaposto) → `GOAL_COMPLETE` rifiutato, report
-  compatto iniettato al coder, fix + verifica, nuovo audit; max 2 round per goal. Errori del revisore non bloccano il goal.
-  Disattivabile con `settings.goalFreshEyesAudit`. Card UI `fresh_eyes_audit`.
+  `git_diff`, `git_status`; thinking sempre attivo) con contesto pulito: obiettivo, checklist tracciata (`todos`), file
+  modificati + `symbolIndex` (`buildSymbolIndex`: definizioni con numero di riga, max 25 per file), diff (max 24 000 char),
+  esito reale degli ultimi build/test e hit dello scanner. Budget passi adattivo `min(12, max(7, 6 + file))` (clamp 2–14).
+  Deve produrre `## Copertura Requisiti` (una riga `[IMPLEMENTATO|PARZIALE|MOCKUP|MANCANTE] · requisito · path:riga ·
+  effetto reale` per OGNI requisito, controllo anti-mockup del wiring end-to-end) e `## Verdetto: PASS|ISSUES`.
+- **`parseAuditReport`** è deterministico: accetta varianti markdown e alias inglesi (MISSING/PARTIAL/MOCK/FAKE/SIMULATED/
+  IMPLEMENTED); qualunque riga `MANCANTE`/`PARZIALE`/`MOCKUP` forza `verdict: ISSUES` e `blocking` anche contro
+  `## Verdetto: PASS`, e diventa un problema CRITICO (ALTO per PARZIALE) se il revisore non l'ha già scritto. Con
+  `requireCoverage` (attivo quando il goal ha toccato file) un PASS senza la matrice riceve 1 richiesta di riformattazione e,
+  se resta senza, è bloccante; un report illeggibile senza verdetto conta come errore del revisore.
+- **Gate in /goal** (`freshEyesGate` → `accept | retry | reject`): gira dopo che l'auto-audit conclude con `GOAL_COMPLETE`.
+  Problemi bloccanti o segnaposto → `retry` con prompt di fix (sezione «Requisiti non coperti o simulati» prima dei bug), fino a
+  `AUDITOR_MAX_ROUNDS = 3`. Se al round 3 restano blocchi → `reject`: niente 4º fix, messaggio di sistema `error` con requisiti
+  e problemi aperti, goal in phase **`blocked`** (mai un falso `done`). Errori infrastrutturali del revisore senza segnaposto
+  non bloccano (warn). Disattivabile con `settings.goalFreshEyesAudit`. Card UI `fresh_eyes_audit`.
 - In /goal la soglia di auto-compattazione effettiva è `min(compactThreshold, 0.62)`.
 
 ## 4. Renderer (`src/renderer`) — linguaggio visivo Apple HIG

@@ -39,9 +39,9 @@ export function buildVerificationGatePrompt(files: readonly string[], lastComman
     VERIFICATION_GATE_MARKER,
     reason,
     'Prima di concludere:',
-    '1. Esegui con `run_command` un test reale mirato e NON interattivo (timeout 15–30s: suite, build o chiamata diretta della logica). Per script interattivi (`.bat`/`.ps1` con `pause`/`set /p`/`choice`/`Read-Host`), testa logica/flag e sintassi senza bloccarti su prompt o `echo X | file.bat`.',
+    '1. Esegui con `run_command` un test reale mirato e NON interattivo (timeout 15–30s: suite, build o chiamata diretta della logica) che eserciti l’effetto reale della logica modificata (non solo compilazione o UI fittizia). Per script interattivi (`.bat`/`.ps1` con `pause`/`set /p`/`choice`/`Read-Host`), testa logica/flag e sintassi senza bloccarti su prompt o `echo X | file.bat`.',
     '2. Su errore: correggi la CAUSA RADICE senza semplificare o rimuovere funzionalità. Su timeout: NON alzare `timeout_sec`, leggi lo script con `read_file` e individua il blocco.',
-    '3. SELF-REVIEW DELLE MODIFICHE: `git_diff` se il workspace è un repo git, altrimenti `read_file` mirato sulle righe toccate; cerca refusi, nomi di variabili/import storpiati, graffe/virgolette mancanti, blocchi duplicati o dimenticati, segnaposto tipo `// ...`. Correggi con `edit_file` chirurgici (mai riscrivere un file lungo con `write_file`).',
+    '3. SELF-REVIEW DELLE MODIFICHE: `git_diff` se il workspace è un repo git, altrimenti `read_file` mirato sulle righe toccate; cerca refusi, nomi di variabili/import storpiati, graffe/virgolette mancanti, blocchi duplicati o dimenticati, segnaposto tipo `// ...`, corpi no-op o mockup. Correggi con `edit_file` chirurgici (mai riscrivere un file lungo con `write_file`).',
     '4. A verifica riuscita (ExitCode 0) — o blocco oggettivo diagnosticato — rispondi riportando comandi ed esiti reali.',
   ].join('\n');
 }
@@ -107,10 +107,10 @@ export function buildSystemPrompt(ctx: PromptContext): string {
     '3. PRIORITÀ ALLE MODIFICHE REALI: appena il bug o la modifica richiesta è chiaro dalle righe lette, applica SUBITO il fix chirurgico alla causa radice con `edit_file`/`write_file` (evita file temporanei a raffica `test1..testN`). NON lanciare raffiche di comandi o test esplorativi su codice ancora rotto prima di aver cambiato una riga. Preferisci sempre `edit_file` chirurgici su piccoli blocchi alla riscrittura di file esistenti lunghi con `write_file`. Dopo ogni modifica ricevi le righe attorno al punto cambiato e una diagnostica sintattica automatica: controllale e correggi subito ogni errore; non lanciare comandi solo per controllare la sintassi.',
     '4. Cambia strategia se un comando fallisce o va in timeout: non ripetere lo stesso comando o sintassi rotta — rileggi il codice reale, correggi il file con `edit_file` e solo dopo riesegui una verifica mirata.',
     '5. TESTING OBBLIGATORIO END-TO-END (DOPO le modifiche, non interattivo, 15–30s): dopo aver modificato il codice verifica con `run_command` comportamento reale, ExitCode 0 ed effetti (la sola diagnostica sintattica non basta). Prima di concludere fai una self-review del diff (`git_diff`, o `read_file` mirato fuori da git) per refusi, nomi/import storpiati e blocchi dimenticati. Mai dichiarare verificato senza prova reale dopo l’ultima modifica né inventare file, simboli o risultati.',
-    '6. DIVIETO ASSOLUTO DI SEMPLIFICAZIONI su errore: mai degradare o rimuovere funzionalità dicendo «l’altra dava errore». Correggi la causa radice; solo su blocco tecnico oggettivo e verificato fermati e spiegalo.',
-    '7. COSTANTI ESATTE, MAI A MEMORIA: `#define`, costanti hex, offset di struct binarie e firme di API di sistema (Windows/WDK/NDIS/SMBIOS/POSIX) vanno lette negli header locali (`search_files`/`read_file`, es. `Windows Kits\\10\\Include`, `node_modules/@types`) oppure con `web_search` (3–6 termini chiave) + `web_fetch` della doc ufficiale; mai indovinarle.',
-    '8. INCREMENTALE 1 FILE → COMPILA → FIX: nei progetti multi-file crea prima header/tipi condivisi e config di build, poi scrivi UN file sorgente alla volta e compila/verifica subito (ExitCode 0, zero errori/warning) prima del successivo; mai 4–5 file lunghi al buio prima della prima compilazione.',
-    '9. ZERO STUB: ogni funzione scritta è realmente implementata e compilabile (vietati `TODO`, `// ...`, `not implemented`, corpi segnaposto).',
+    `6. DIVIETO ASSOLUTO DI SEMPLIFICAZIONI, RIDUZIONE SCOPE O SCUSE: mai degradare o rimuovere funzionalità su errore («l’altra dava errore») né tagliare in anticipo requisiti o moduli richiesti per «sicurezza», «stabilità» o «complessità». Correggi la causa radice; se un requisito è oggettivamente impossibile qui, NON sostituirlo con un mockup: fermati e spiegalo (in /goal termina con \`${GOAL_BLOCKED}\`, mai \`${GOAL_COMPLETE}\`).`,
+    '7. RESEARCH-BEFORE-CODE, COSTANTI ESATTE MAI A MEMORIA: prima di scrivere codice per moduli di sistema o API complesse (kernel/OS/driver/IOCTL/protocolli/SDK) ricava firme, struct, `#define`, costanti hex/offset e flusso dati reali dagli header locali (`search_files`/`read_file`, es. `Windows Kits\\10\\Include`, `node_modules/@types`) o con `web_search` (3–6 termini chiave) + `web_fetch` della doc ufficiale. Vietato ripiegare sull’API più semplice o superficiale eludendo l’integrazione richiesta.',
+    '8. VERTICAL SLICE — CORE REALE PRIMA DELLA GUI: nei progetti multi-modulo crea prima header/tipi condivisi e config di build, poi UN modulo backend reale completo alla volta: scrivi UN file → compila → verifica l’effetto reale (ExitCode 0, zero errori/warning) prima del successivo; mai 4–5 file lunghi al buio. UI/wrapper solo per ultimi, sopra funzionalità reali già operative.',
+    '9. ZERO STUB E ZERO MOCKUP / GUSCI VUOTI: ogni funzione è realmente implementata e compilabile (vietati `TODO`, `// ...`, `not implemented`, corpi no-op) e interagisce davvero con API, buffer e flussi dati richiesti: mai mockup, simulatori o dati fittizi locali per la UI spacciati per implementazione reale.',
     '',
     'Shell Windows / PowerShell / Batch (NON INTERATTIVA):',
     '- Comandi brevi, chiari e validi in PowerShell 5.1 (`;` mai `&&`, niente sintassi bash o catene fragili).',
@@ -156,7 +156,11 @@ export function buildSystemPrompt(ctx: PromptContext): string {
 export function buildGoalStartPrompt(goal: string): string {
   return (
     `OBIETTIVO /GOAL:\n${goal}\n\n` +
-    'Inizia esplorando il workspace con read_file/list_dir (per indagini ampie su più file usa delegate_explore), crea la checklist con update_todo, poi per ogni voce: Diagnosi → modifica reale con edit_file/write_file → 1 verifica mirata non interattiva, fino al completamento reale.'
+    'Esplora con read_file/list_dir (indagini ampie: delegate_explore), poi in ordine:\n' +
+    '1. MAPPA REQUISITI 1-A-1: una voce `update_todo` per OGNI modulo/funzione richiesta (niente accorpamenti o tagli).\n' +
+    '2. RICERCA TECNICA PRIMA DEL CODICE: per API/struct/flussi di sistema complessi leggi header/SDK locali o doc ufficiale (`web_search`/`web_fetch`) e fissa l’API/buffer reale.\n' +
+    '3. VERTICAL SLICE (CORE PRIMA DELLA GUI): un modulo reale completo alla volta (edit_file → compila → verifica l’effetto reale); mai GUI su backend finto o vuoto.\n' +
+    `4. ZERO SCORCIATOIE / ZERO MOCKUP: requisito irrealizzabile in locale → spiega il blocco e termina con \`${GOAL_BLOCKED}\`; mai dati fittizi né \`${GOAL_COMPLETE}\`.`
   );
 }
 
@@ -164,7 +168,8 @@ export function buildGoalContinuePrompt(goal: string, todos: readonly TodoItem[]
   const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
   return (
     `Continua autonomamente verso il completamento dell'obiettivo /GOAL.\nObiettivo: ${goal}\n${list}` +
-    `Aggiorna update_todo, esegui verifiche reali non interattive e, quando tutto è verificato, termina con \`${GOAL_COMPLETE}\`.`
+    'Aggiorna update_todo e lavora sulla prossima voce `in_progress`/`pending` con implementazione reale (niente mockup o scorciatoie) e verifiche non interattive. ' +
+    `Termina con \`${GOAL_COMPLETE}\` solo quando OGNI voce ha un effetto reale verificato.`
   );
 }
 
@@ -183,10 +188,10 @@ export function buildGoalAuditPrompt(goal: string, vault?: VaultAuditExtra | nul
     `Obiettivo originale: ${goal}`,
     '',
     'Prima di concludere definitivamente:',
-    '1. Ricontrolla ogni singolo requisito dell’obiettivo originale.',
-    '2. Esegui almeno un controllo reale non interattivo (test, build, verifica mirata o lettura file; timeout 15–30s, mai bloccarti su prompt interattivi) per confermare assenza di bug o parti incomplete.',
+    '1. Verifica 1-a-1 OGNI requisito dell’obiettivo con `file:riga` reali: nessun modulo omesso, ridotto per «sicurezza/stabilità» o sostituito da un mockup/simulatore.',
+    '2. Verifica il wiring end-to-end (entrypoint/UI → logica → API/buffer/stato reale) con almeno un controllo reale non interattivo che mostri un effetto osservabile (timeout 15–30s, mai prompt interattivi): compilare o aprire una GUI non basta.',
     '3. Self-review del diff reale: `git_diff` se il workspace è un repo git, altrimenti `read_file` mirato sui punti toccati; cerca refusi, nomi di variabili/import storpiati, graffe/virgolette mancanti, blocchi duplicati o dimenticati e segnaposto tipo `// ...`.',
-    '4. Se trovi qualsiasi mancanza o errore, sistemalo subito ora con `edit_file` chirurgici (mai riscrivere file lunghi con `write_file`).',
+    `4. Se trovi mancanze, errori o requisiti mancanti/simulati, sistemali subito con \`edit_file\` chirurgici (mai riscrivere file lunghi con \`write_file\`); se irrealizzabili, spiegalo e termina con \`${GOAL_BLOCKED}\`.`,
     `5. Solo se TUTTO è realmente verificato e completo, rispondi con un riepilogo conciso dei file e delle verifiche e termina con \`${GOAL_COMPLETE}\`.`,
     ...extra,
   ].join('\n');

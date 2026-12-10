@@ -1,6 +1,7 @@
 // Pillar 5: context hygiene on long /goal runs (earlier auto-compaction for IQ2_S attention).
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { trimOldToolOutputs } from '../src/main/agent/context';
+import { SessionWorkingMemory } from '../src/main/agent/working-memory';
 import type { ChatMessage } from '../src/main/agent/chat-types';
 import { DEFAULT_SETTINGS } from '../src/main/services/settings-store';
 import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
@@ -61,5 +62,91 @@ describe('trimOldToolOutputs keeps the last 2 rounds intact and compresses super
     expect(outputs[1]).toContain('R1-END ExitCode: 1');
     expect(outputs[2]).toBe(big('R2'));
     expect(outputs[3]).toBe(big('R3'));
+  });
+});
+
+describe('SessionWorkingMemory goal contract (requirements survive compaction, 0 GPU)', () => {
+  const todos = [
+    { title: 'Lettura reale del buffer del dispositivo', status: 'done' },
+    { title: 'Servizio di rete collegato al driver', status: 'in_progress' },
+    { title: 'Pannello di stato sopra il servizio reale', status: 'pending' },
+  ];
+
+  it('renders the active goal and only the OPEN requirements at the top of the block and of the compaction notes', () => {
+    const wm = new SessionWorkingMemory();
+    wm.recordEdit('src/net/adapter.c', 10, 0);
+    wm.setGoalContract('integra driver, servizio di rete e pannello di stato', todos);
+    const block = wm.renderPromptBlock();
+    const lines = block.split('\n');
+    expect(lines[0]).toBe('<session_working_memory>');
+    expect(lines[1]).toBe('Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): integra driver, servizio di rete e pannello di stato');
+    expect(lines[2]).toBe('Requisiti ancora aperti: Servizio di rete collegato al driver · Pannello di stato sopra il servizio reale');
+    expect(lines[3]).toMatch(/^File modificati in questa chat: src\/net\/adapter\.c/);
+    expect(block).not.toContain('Lettura reale del buffer');
+    // the compaction summary carries the same anchor, so it survives every compaction of the context
+    const notes = wm.renderCompactionNotes();
+    expect(notes.split('\n')[0]).toContain('Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): integra driver');
+    expect(notes).toContain('Requisiti ancora aperti: Servizio di rete collegato al driver | Pannello di stato sopra il servizio reale');
+  });
+
+  it('clips the goal (450) and the open items (10 × 90 chars); updates on every checklist change', () => {
+    const wm = new SessionWorkingMemory();
+    const many = Array.from({ length: 14 }, (_, i) => ({ title: `Modulo ${i} ${'x'.repeat(120)}`, status: 'pending' }));
+    wm.setGoalContract('g'.repeat(900), many);
+    const c = wm.getGoalContract();
+    expect(c?.goal.length).toBe(450);
+    expect(c?.openItems).toHaveLength(10);
+    expect(c?.openItems.every((t) => t.length <= 90)).toBe(true);
+    wm.setGoalContract('obiettivo', [{ title: 'unico', status: 'done' }]);
+    expect(wm.renderPromptBlock()).not.toContain('Requisiti ancora aperti');
+    expect(wm.renderPromptBlock()).toContain('Obiettivo /goal attivo');
+  });
+
+  it('is fully backward compatible without a contract; cleared by clearGoalContract/reset, preserved by hydrateFromUi', () => {
+    const wm = new SessionWorkingMemory();
+    expect(wm.renderPromptBlock()).toBe('');
+    expect(wm.renderCompactionNotes()).toBe('');
+    wm.setGoalContract('obiettivo', todos);
+    wm.hydrateFromUi([]);
+    expect(wm.renderPromptBlock()).toContain('Obiettivo /goal attivo');
+    wm.clearGoalContract();
+    expect(wm.renderPromptBlock()).toBe('');
+    wm.setGoalContract('obiettivo', todos);
+    wm.reset();
+    expect(wm.getGoalContract()).toBeNull();
+    expect(wm.renderPromptBlock()).toBe('');
+  });
+});
+
+describe('/goal anchors its contract in the working memory of every turn', () => {
+  let mock: MockLlama;
+  const harnesses: Harness[] = [];
+  beforeAll(async () => {
+    mock = await startMockLlama({ port: 0 });
+  });
+  afterAll(async () => {
+    await mock.close();
+  });
+  afterEach(() => {
+    while (harnesses.length) harnesses.pop()?.cleanup();
+    mock.requests.length = 0;
+  });
+  const lastUser = (r: MockLlama['requests'][number]) => String([...r.messages].reverse().find((m) => m.role === 'user')?.content ?? '');
+
+  it('goal text + open checklist items reach the model during the goal (synced after update_todo) and disappear after it', async () => {
+    const h = createHarness(mock, { goalAutoApprove: true });
+    harnesses.push(h);
+    await h.runner.submit('/goal [[goal]] crea goal.txt');
+    expect(h.runner.getState().goal?.phase).toBe('done');
+    const auditTurn = mock.requests.find((r) => lastUser(r).includes('AUDIT OBBLIGATORIO'));
+    const wm = lastUser(auditTurn!);
+    expect(wm).toContain('<session_working_memory>');
+    expect(wm).toContain('Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): [[goal]] crea goal.txt');
+    expect(wm).toMatch(/Requisiti ancora aperti: .*Verificare il risultato/);
+
+    mock.requests.length = 0;
+    await h.runner.submit('[[native-tool]] crea native.txt');
+    expect(mock.requests.length).toBeGreaterThan(0);
+    expect(mock.requests.every((r) => !JSON.stringify(r.messages).includes('Obiettivo /goal attivo'))).toBe(true);
   });
 });
