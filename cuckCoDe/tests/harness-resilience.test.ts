@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { canonicalReadCallKey, normalizeCommandTarget, semanticFailureSignature } from '../src/main/agent/agent-runner';
 import { buildSystemPrompt, buildVerificationGatePrompt, VERIFICATION_GATE_MARKER } from '../src/main/agent/prompts';
-import { runPowerShell } from '../src/main/agent/shell';
+import { powerShellArgs, runPowerShell } from '../src/main/agent/shell';
 import { executeTool, getToolSchemas } from '../src/main/agent/tools';
 import { GitService } from '../src/main/services/git-service';
 import { DEFAULT_SETTINGS, SettingsStore } from '../src/main/services/settings-store';
@@ -119,12 +119,22 @@ afterEach(async () => {
 
 // ---------------------------------------------------------------- 1. shell.ts idle watchdog & partial output
 describe('shell.ts execution policy', () => {
-  it.runIf(process.platform === 'win32')('runs .ps1 scripts (npm.ps1) even when the machine policy is Restricted: Bypass for the child only', async () => {
+  it('the child PowerShell always gets -ExecutionPolicy Bypass (process scope only, never Set-ExecutionPolicy)', () => {
+    // Deterministic: the output of Get-ExecutionPolicy depends on the machine (a Group Policy scope wins over -ExecutionPolicy
+    // and on the GitHub Windows runner it printed nothing), so the mechanism is checked on the arguments themselves.
+    const args = powerShellArgs('npm test');
+    const i = args.indexOf('-ExecutionPolicy');
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(args[i + 1]).toBe('Bypass');
+    expect(args.indexOf('-Command')).toBeGreaterThan(i);
+    expect(args.join(' ')).not.toMatch(/Set-ExecutionPolicy/i);
+  });
+
+  it.runIf(process.platform === 'win32')('runs .ps1 scripts (npm.ps1) through the agent shell', async () => {
     const cwd = tmpDir('shell-policy');
     fs.writeFileSync(path.join(cwd, 'probe.ps1'), 'Write-Output "ps1-ok"\n', 'utf8');
-    const res = await runPowerShell('Get-ExecutionPolicy; & ./probe.ps1', { cwd, timeoutMs: 30_000 });
+    const res = await runPowerShell('& ./probe.ps1', { cwd, timeoutMs: 30_000 });
     expect(res.exitCode).toBe(0);
-    expect(res.stdout).toMatch(/Bypass/);
     expect(res.stdout).toContain('ps1-ok');
   }, 35_000);
 });
