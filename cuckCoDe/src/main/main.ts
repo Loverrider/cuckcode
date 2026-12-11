@@ -1,5 +1,5 @@
 // Electron main process: lifecycle, secure BrowserWindow, service wiring.
-import { app, BrowserWindow, dialog, nativeTheme, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme, powerSaveBlocker, session, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,7 @@ import { GpuMonitor } from './services/gpu-monitor';
 import { MemoryService } from './services/memory-service';
 import { ProjectsService, projectKeyOf } from './services/projects';
 import { ServerManager } from './services/server-manager';
+import { SleepGuard } from './services/sleep-guard';
 import { detectQwenRoot, SettingsStore } from './services/settings-store';
 import { TerminalService } from './services/terminal';
 import { VoiceService } from './services/voice-service';
@@ -137,19 +138,26 @@ async function boot(): Promise<void> {
     onChanged: () => broadcast(PUSH.memoryChanged, null),
   });
   let projects: ProjectsService | null = null;
+  // Night shift: Windows must not suspend the PC while an unattended /goal runs (screen may still turn off).
+  const sleepGuard = new SleepGuard(powerSaveBlocker);
   const agent = new AgentRunner({
     getRoot: () => workspace.getRoot(),
     getProjectRoot: () => projectKeyOf(workspace.getInfo()) ?? workspace.getRoot(),
     onChatChanged: () => projects?.onChatChanged(),
     chats,
     getSettings: () => settings.get(),
-    emit: (e) => broadcast(PUSH.agentEvent, e),
+    emit: (e) => {
+      broadcast(PUSH.agentEvent, e);
+      sleepGuard.onAgentEvent(e);
+    },
     onWorkspaceChanged: () => workspace.notifyChanged(),
     serverUrl: () => settings.get().serverUrl,
     getNCtx: () => server.getNCtx(),
     sessionsDir: path.join(userData, 'sessions'),
     git,
     getModelAlias: () => server.getModel(),
+    // Night shift: an unattended /goal restarts a dead llama-server instead of stopping for the night.
+    ensureServerOnline: (timeoutMs) => server.ensureOnline({ timeoutMs, allowRestart: true }),
     vault,
     memory,
   });

@@ -25,6 +25,7 @@ import type { SystemMessage } from '../src/shared/types';
 import { GitService } from '../src/main/services/git-service';
 import { DEFAULT_SETTINGS } from '../src/main/services/settings-store';
 import { createHarness, makeTempDir, removeDir, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
+import { startScriptedMock } from './helpers/scripted-mock';
 
 const lines = (hits: Array<{ line: number }>) => hits.map((h) => h.line);
 
@@ -642,9 +643,62 @@ describe('Fresh-Eyes Auditor sub-agent (isolated, read-only, mock on port 0)', (
     expect(r).toMatchObject({ verdict: 'ISSUES', blocking: true, missingCoverageSection: true });
   });
 
+  it('an empty or cut-off reasoning verdict gets one direct (no-think, tool-less) retry instead of «Nessun verdetto»', async () => {
+    root = makeTempDir('auditor');
+    const REPORT = [
+      '## Copertura Requisiti',
+      '- [PARZIALE] · cicli come #CYCLE! · src/sheet.js:99 · manca il controllo',
+      '',
+      '## Verdetto: ISSUES',
+      '- ALTO · src/sheet.js:99 · ciclo non rilevato · fix: restituire #CYCLE!',
+    ].join('\n');
+    const scripted = await startScriptedMock((req) => {
+      // with reasoning on, the model burns the whole budget thinking and never writes the verdict
+      if (req.chat_template_kwargs?.enable_thinking === true) return { reasoning: 'penso a lungo...', text: '', finish: 'length' };
+      return { text: REPORT };
+    });
+    try {
+      const r = await runFreshEyesAudit({
+        goal: 'foglio di calcolo con rilevamento cicli',
+        round: 2,
+        files: [{ file: 'src/sheet.js', added: 10, deleted: 0 }],
+        diff: '',
+        commands: [],
+        stubHits: [],
+        baseUrl: scripted.url,
+        nCtx: 32768,
+        root,
+        settings: { ...DEFAULT_SETTINGS },
+        git: new GitService({ getRoot: () => root, setRoot: () => undefined }),
+        think: 'auto',
+        signal: new AbortController().signal,
+        requireCoverage: true,
+        maxSteps: 2,
+      });
+      expect(r).toMatchObject({ verdict: 'ISSUES', blocking: true, missingCoverageSection: false });
+      expect(r.report).not.toContain('Nessun verdetto');
+      const direct = scripted.requests.at(-1);
+      expect(direct?.chat_template_kwargs?.enable_thinking).toBe(false);
+      expect(direct?.chat_template_kwargs).not.toHaveProperty('reasoning_effort');
+      expect(direct?.tools ?? []).toEqual([]);
+      expect(String(direct?.messages.at(-1)?.content)).toContain('Scrivi ORA il report finale');
+    } finally {
+      await scripted.close();
+    }
+  });
+
   it('system prompt enforces 1-to-1 coverage, anti-mockup and both report sections', () => {
     const sys = buildAuditorSystemPrompt('/ws', 10);
     for (const part of ['COPERTURA 1-A-1', 'ANTI-MOCKUP', 'MOCKUP', 'max 450 parole', '## Copertura Requisiti', '## Verdetto: PASS oppure ISSUES', 'sicurezza/stabilità']) {
+      expect(sys).toContain(part);
+    }
+  });
+
+  it('system prompt asks for edge cases beyond the visible tests and untouched code when the goal says ALL bugs', () => {
+    // Regression (night bench "lru", 11/12): visible tests green, Fresh-Eyes PASS, yet memoize() still did not cache an
+    // undefined result (`get(k) !== undefined` instead of `has(k)`) in a goal that asked to fix ALL bugs.
+    const sys = buildAuditorSystemPrompt('/ws', 10);
+    for (const part of ['CASI LIMITE', 'test verdi NON provano', 'undefined', 'falsy', 'funzioni NON modificate', 'TUTTI i bug']) {
       expect(sys).toContain(part);
     }
   });

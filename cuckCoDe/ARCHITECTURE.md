@@ -58,12 +58,15 @@ compactThreshold:0.72, commandTimeoutSec:120, diffView:'split', sidebarVisible:t
   200 → `online`; 503 → `loading`; connessione rifiutata → `offline` (o `starting` se il processo gestito è vivo
   e avviato da < 10 min); processo gestito terminato con codice ≠ 0 → `error` con `lastError` dall'ultima riga log.
 - Quando passa a `online`: `GET /props` → `nCtx` = `default_generation_settings.n_ctx ?? n_ctx`, `model` = `model_alias ?? model_path basename`.
-- `start()`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <qwenRoot>\start-server.ps1`, `cwd=qwenRoot`,
+- `start()`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <qwenRoot>\start-server.ps1 [-Port N] [-Quant IQ2_S|IQ3_XXS] [-CtxSize N]`
+  (i tre parametri solo per `start-server.ps1`; `-Quant` da `resolveQuant(settings.modelQuant)`: `auto` → IQ3_XXS se il gguf
+  esiste in `models/GSQ-RCO-IQ3_XXS/`, altrimenti IQ2_S; `-CtxSize` = `settings.serverCtxSize`), `cwd=qwenRoot`,
   `windowsHide:true`, stdout+stderr → ring buffer 3000 righe, push `server:log` a batch (≤ ogni 150 ms). Se il server
   risulta già online non avvia nulla.
 - `stop()`: processo gestito → `taskkill /PID <pid> /T /F`. Non gestito → trova il PID in ascolto sulla porta
   (`Get-NetTCPConnection -LocalPort <port> -State Listen`) e lo termina **solo se** il nome processo è `llama-server`.
 - `restart()` = stop, attesa porta libera (max 15 s), start.
+- `ensureOnline({timeoutMs, allowRestart})`: `true` se online; con `allowRestart` avvia (o riavvia se il processo gestito è in `error`) e fa polling fino a online/timeout; mai eccezioni per offline (→ `false`).
 - Mai cambiare host: il server resta su 127.0.0.1. Push `server:status-changed` a ogni cambio.
 - Alla chiusura dell'app il server gestito NON viene fermato (resta per altri tool), salvo esplicito stop.
 
@@ -119,10 +122,12 @@ ogni 2.5 s (solo mentre la finestra è visibile); `null` se nvidia-smi manca. Pu
 - `POST {serverUrl}/v1/chat/completions`, `stream:true`, `stream_options:{include_usage:true}`, header `Authorization: Bearer local-qwen4`,
   `model` = alias da /props o `qwen4-35b-a3b-abliterated`, `tools` + `tool_choice:'auto'` (omessi in compattazione),
   `chat_template_kwargs:{ enable_thinking }`.
-- **Sampling** (`sampling.ts`): Thinking ON → `temperature 0.6, top_p 0.95, top_k 20`; Thinking OFF (passi meccanici:
-  codice/edit/tool) → `temperature 0.3, top_p 0.85, top_k 20, min_p 0.05`. **Zero penalità sui logit** (niente
-  `presence_penalty`/`repeat_penalty`/DRY): su IQ2_S storpiano percorsi e macro C lunghe. `max_tokens` libero fino a
-  `nCtx − promptStimati − 256`. Budget soft del `<think>` per fase (`thinking.ts`): deep 8192 / lean 4096, inviato come
+- **Sampling** (`sampling.ts`): preset ufficiali Qwen4. Thinking ON → `temperature 1.0, top_p 0.95, top_k 20, min_p 0`; Thinking OFF
+  → `temperature 0.7, top_p 0.8, top_k 20, min_p 0`. **Zero penalità sui logit** di proposito (niente
+  `presence_penalty`/`repeat_penalty`/DRY, anche se la model card suggerisce 1.5 per non-thinking): storpiano identificatori,
+  percorsi e macro C lunghe; il thinking fuori controllo è gestito da budget soft + `StreamLoopGuard`. Con thinking ON
+  `reasoning_effort` (`high`|`xhigh`) va in `chat_template_kwargs`, mai con thinking OFF (il template solleva eccezione). `max_tokens` libero fino a
+  `nCtx − promptStimati − 256`. Budget soft del `<think>` per fase (`thinking.ts`): deep 12288 / lean 6144 (clamp: headroom risposta = max(2048, 35% di max_tokens)), inviato come
   `reasoning_budget_tokens` + `thinking_budget_tokens` (+ messaggio); `start-server.ps1` usa `--reasoning-budget -1`
   perché un valore CLI ≥ 0 sostituirebbe quello per-request (verifica: `node scripts/probe-reasoning-budget.mjs`).
 - Parsing SSE riga per riga: `delta.reasoning_content` → reasoning, `delta.content` → testo, `delta.tool_calls[]` accumulati per `index`.
@@ -153,7 +158,9 @@ ogni 2.5 s (solo mentre la finestra è visibile); `null` se nvidia-smi manca. Pu
 | `git_diff` | path? | sola lettura, max 12 000 char |
 
 Modalità sola lettura (plan/ask/review/grill): schemi solo dei tool non mutanti; `run_command` ammesso solo se `isReadOnlyCommand`
-(altrimenti risultato `blocked`). `checkCommand` bloccante sempre, in ogni modalità, anche con auto-approvazione.
+(altrimenti risultato `blocked`). **Nessun filtro sui comandi dell'agente** (scelta dell'utente, 11/12/2026): con auto-approvazione
+qualunque comando viene eseguito, anche quelli che `classifyCommand` classifica `blocked`/`high_risk`. `checkCommand` filtra solo il
+terminale integrato (`services/terminal.ts`). Senza auto-approvazione ogni comando mutante passa dalla conferma (§3.4).
 Il card UI del tool (`ToolMessage`) ha `title` sintetico (`edit_file src/app.ts`, `run_command npm test`), `filePath` relativo,
 `output` anteprima ≤ 4000 char. Dopo ogni tool mutante → push `workspace:changed`.
 
@@ -194,6 +201,9 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
      tranne system + coda recente (ultimi ~6, senza spezzare coppie assistant.tool_calls ↔ tool); sostituiti da un messaggio
      `user` "[RIEPILOGO DEL CONTESTO PRECEDENTE] …" (deve includere obiettivo, decisioni, file toccati, stato checklist, prossimi passi).
   3. **Fallback**: se il riassunto fallisce, elimina i messaggi più vecchi fino a sotto soglia−0.1, mantenendo la coerenza delle coppie.
+  - Durante un `/goal` attivo (fase working/audit, senza tema `/compact`) lo stadio 2 NON chiama il modello:
+    `buildGoalCompactionSummary` ricostruisce lo stato (checklist, file letti, ultimo comando con esito, ultima nota) e in testa
+    resta la specifica integrale (`GOAL_PIN_HEADER`). Misurato su Qwen4 IQ3_XXS a 32k: 37 riassunti LLM in 90 min (~35 s l'uno).
 - `/compact` forza stadio 1+2. Ogni compattazione → `SystemMessage` info + `context.compactions++`.
 
 ### 3.8 Turno agente e loop /goal (`agent-runner.ts`)
@@ -243,6 +253,11 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
   esito reale degli ultimi build/test e hit dello scanner. Budget passi adattivo `min(12, max(7, 6 + file))` (clamp 2–14).
   Deve produrre `## Copertura Requisiti` (una riga `[IMPLEMENTATO|PARZIALE|MOCKUP|MANCANTE] · requisito · path:riga ·
   effetto reale` per OGNI requisito, controllo anti-mockup del wiring end-to-end) e `## Verdetto: PASS|ISSUES`.
+  Controllo 4 «casi limite non coperti dai test»: test verdi non provano la completezza; 0, '', null, undefined, NaN, confini,
+  valori falsy usati come «assente»; con un obiettivo «TUTTI i bug» legge anche le funzioni non modificate dei file citati.
+- **Auto-audit del coder** (`buildGoalAuditPrompt`, ciclo di audit obbligatorio): passo 3 «Casi combinati»: per ogni regola che
+  l'obiettivo dichiara valida SEMPRE (rilettura identica, idempotenza, ordinamento, unicità) un test con UN input che combina
+  tutti i casi, eseguito davvero (il revisore Fresh-Eyes è in sola lettura e non esegue codice).
 - **`parseAuditReport`** è deterministico: accetta varianti markdown e alias inglesi (MISSING/PARTIAL/MOCK/FAKE/SIMULATED/
   IMPLEMENTED); qualunque riga `MANCANTE`/`PARZIALE`/`MOCKUP` forza `verdict: ISSUES` e `blocking` anche contro
   `## Verdetto: PASS`, e diventa un problema CRITICO (ALTO per PARZIALE) se il revisore non l'ha già scritto. Con
@@ -254,6 +269,74 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
   e problemi aperti, goal in phase **`blocked`** (mai un falso `done`). Errori infrastrutturali del revisore senza segnaposto
   non bloccano (warn). Disattivabile con `settings.goalFreshEyesAudit`. Card UI `fresh_eyes_audit`.
 - In /goal la soglia di auto-compattazione effettiva è `min(compactThreshold, 0.62)`.
+
+### 3.10 Night shift (/goal non presidiato) (`goal-guard.ts`, `goal-report.ts`, puri e testati)
+Obiettivo: `/goal` può girare tutta la notte; un errore transitorio non chiude il goal e ogni goal lascia un report su disco.
+- **Opzioni**: `/goal [--entro HH:MM | --ore N] <obiettivo>` (`parseGoalArgs`: solo opzioni iniziali; `HH:MM` = prossima occorrenza
+  locale, già passata → domani; `N` decimale 0.25–24). Opzione sconosciuta/non valida = testo normale, nessuna scadenza.
+  `/goal da nota` non usa le opzioni. La scadenza è in `goal.deadline`.
+- **Recupero (`settings.goalAutoRecover`, default on)**: `turn()` restituisce `failed` con `failureKind` (`connection` |
+  `loop` | `json`) e `failureMessage`; `classifyTurnFailure` mappa su `connection | loop | other` (senza kind: regex su
+  ECONNREFUSED / fetch failed / «non è raggiungibile» / socket / 5xx). `RecoveryBudget`: max 3 recuperi consecutivi senza
+  progresso, 12 totali. `connection` → attesa abortibile con backoff 30 s, 1, 2, 4, 5, 5 min (≈17 min) e a ogni passo
+  `ensureServerOnline?(180000)` (opzione di `AgentRunner`, cablata in `main.ts`) oppure sonda `GET /health`; online → ciclo di
+  ripresa; esauriti i passi → `blocked`. `loop|json|other` → ciclo con `buildGoalRecoveryPrompt` (cambia strategia, rileggi il
+  file, verifica reale, voce impossibile → resta `pending` e si passa alla successiva). Ogni recupero incrementa
+  `goal.recoveries` ed emette un messaggio di sistema. Con `goalAutoRecover=false` il turno fallito chiude il goal `blocked` come prima.
+- **Guardia di progresso**: `GoalProgressWatch` confronta per ciclo di lavoro (file+righe modificate, voci `done`, comandi di
+  verifica riusciti): invariato per 4 cicli → `stalled` (prompt di recupero, richiamato ogni 2 cicli), per 8 → `dead` →
+  `blocked` («nessun progresso per 8 cicli»).
+- **Scadenza**: a `deadline − goalWrapUpMinutes` (default 30, dal 2º ciclo) viene inviato una volta `buildGoalWrapUpPrompt`
+  (stabilizza solo la voce corrente, verifica reale, niente nuove funzionalità); se dopo la chiusura il goal non è completo →
+  `stopped` con motivo «scadenza». A `deadline + 20 min` (`hardStopDue`) il goal viene abortito come uno Stop utente.
+- **Checkpoint git (`settings.goalCheckpointCommits`, default on)**: se il workspace è un repo git con albero pulito all'avvio
+  crea `cuck/goal-<slug>-<YYYYMMDD-HHMM>` (con `goalUseWorktree` usa il branch del worktree), ricorda il commit di partenza e,
+  dopo ogni round in cui una voce passa a `done` con albero sporco, committa `goal: ✓ <titolo>`; a fine goal, se sporco,
+  `goal: fine (<fase>)`. Mai push, mai cambio automatico di branch. Qualsiasi errore git o albero sporco all'avvio disattiva i
+  checkpoint (motivo nel report) senza far fallire il goal.
+- **Report finale**: in `finally`, SEMPRE (done / blocked / stopped / scadenza / crash), `buildGoalReport` scrive
+  `<root>/.cuckcode/reports/goal-YYYYMMDD-HHMM.md` (`writeGoalReport`; aggiunge `.cuckcode/` a `.git/info/exclude`, mai al
+  `.gitignore`). Sezioni: STATO, CHECKLIST, FILE MODIFICATI (`git diff --stat <commit di partenza>` o mappa dei file toccati),
+  COMANDI ESEGUITI, VERIFICHE, PROBLEMI APERTI, CHECKPOINT GIT, RIEPILOGO DEL MODELLO (una chiamata breve senza thinking,
+  saltata se il server non risponde), PROSSIMO PASSO. Un errore di scrittura è un avviso, mai un'eccezione.
+  Nei comandi e negli errori il prefisso `cd <cartella>;` è tolto (`stripLeadingCd`); errori deduplicati, al massimo i 6 più recenti.
+  `normalizeCommandForm` (memoria errori) ignora `cd` iniziale e filtri/redirect finali di solo output, così un `npm test` verde
+  chiude i fallimenti dello stesso comando lanciato con filtri diversi.
+  `goal.reportPath` + messaggio di sistema «Report salvato in …» con il testo del report in chat.
+- **Report in corso (anti-spegnimento)**: mentre il goal gira, `writeGoalProgress` riscrive
+  `.cuckcode/reports/goal-<inizio>-in-corso.md` (titolo «(IN CORSO)», fase all'ultimo aggiornamento, istruzioni per riprendere;
+  0 GPU, niente git, niente LLM) dopo ogni ciclo e, dentro i cicli lunghi, dopo un round di tool in cui una voce diventa `done`
+  o al più ogni `GOAL_PROGRESS_INTERVAL_MS` (5 min). Scrittura sicura `writeFileDurable` (temp + `fsync` + rename); il report
+  finale (scritto con `fsync`) lo sostituisce e il file in corso viene cancellato. Anche `SessionStore.save` (autosave) fa `fsync`
+  prima del rename: dopo un'interruzione di corrente un file non sincronizzato può rileggersi pieno di zeri.
+- **Niente sospensione** (`services/sleep-guard.ts`, puro + `main.ts`): con un goal in `working`/`audit` `SleepGuard` tiene un
+  `powerSaveBlocker('prevent-app-suspension')` (lo schermo può spegnersi, il sistema resta attivo); rilasciato a fine goal.
+- `settings.reasoningEffort` (`high`|`xhigh`) viene inviato come `reasoning_effort` solo nelle richieste con thinking attivo.
+
+### 3.11 Memoria di progetto e comandi (`project-memory.ts`, `prompts.ts`, `agent-runner.ts`)
+- **CUCK.md** (stile Claude Code): `loadProjectMemory(root)` cerca nella sola root del workspace, in ordine, `CUCK.md` → `AGENTS.md` →
+  `CLAUDE.md` (nomi esatti, niente ricorsione; cartelle e file vuoti ignorati). Legge ≤ 64 KB, normalizza (BOM, CRLF, righe vuote
+  multiple) e tronca a **3000 caratteri** con il marcatore `[… troncato]`. `signature` = `file:size:mtimeMs`. Errore di lettura → `null`.
+- Il testo entra nel system prompt come `<project_memory file="…">…</project_memory>` (`renderProjectMemoryBlock`, preceduto da una riga:
+  sono le regole proprie del progetto, seguirle, aggiornare CUCK.md solo su richiesta; un `</project_memory>` nel file è neutralizzato).
+  Senza memoria il prompt base è identico a prima (test anti-bloat < 7600 caratteri). Il runner lo ricarica a inizio turno (una stat +
+  una lettura limitata) e include la `signature` in `baseSystemKey`: `messages[0]` resta byte-identico finché il file non cambia
+  (KV cache llama-server) e viene ricostruito, una sola volta, dopo una modifica.
+- **/init**: turno one-shot in modalità code con `buildInitPrompt(existing)`: esplora in sola lettura i manifest (package.json,
+  pyproject.toml, *.csproj/*.sln, Cargo.toml, go.mod, Makefile, README), ESEGUE una volta il comando di test (o build) per verificarlo e
+  scrive `CUCK.md` (≤ 60 righe, italiano; `## Comandi` con ✓ sui verificati, `## Struttura`, `## Convenzioni`, `## Da non toccare`,
+  `## Note`). Se esiste, lo aggiorna con edit mirati preservando il testo sotto `## Note`; chiude con 3 righe di riepilogo.
+- **/review [cosa]**: senza argomenti e in un repo git rivede prima le modifiche non committate (`git_diff`), altrimenti l'ultimo commit
+  (`git show --stat HEAD` + letture mirate); fuori da git i file principali. Con argomenti rivede quel bersaglio. Resta in sola lettura;
+  il prompt della modalità impone l'output: voci per severità `CRITICO | ALTO | MEDIO | BASSO` come `file:riga — problema — correzione
+  proposta`, poi `Verdetto: OK | DA CORREGGERE` e una riga di sintesi.
+- **/compact [tema]**: il tema (max 200 caratteri, a riga singola) è aggiunto alla richiesta di riassunto dello stadio 2
+  (`buildSummaryRequest(..., focus)`): «Concentrati soprattutto su: <tema>». Senza tema la richiesta è identica a prima.
+- **/status** (nessuna chiamata LLM): messaggio di sistema info con modello (alias, `modelQuant`, `reasoningEffort`), contesto usato/max e %,
+  compattazioni, ultimi tok/s, modalità, checklist fatte/totali, goal (fase, ciclo, recuperi, scadenza HH:MM, `reportPath`) se presente e
+  file di memoria di progetto caricato o «nessuna».
+- **/report** (nessuna chiamata LLM): mostra `goal.reportPath` se esiste, altrimenti il più recente (mtime) `.cuckcode/reports/goal-*.md`
+  della root, come fa `/goal` a fine run (max 20000 caratteri); nessun report → notice «Nessun report /goal in questo progetto.».
 
 ## 4. Renderer (`src/renderer`) — linguaggio visivo Apple HIG
 
@@ -487,8 +570,8 @@ grande composer con le azioni dentro.
   `max_tokens` 6144 sempre limitato dal contesto residuo); il system prompt di default include le regole Boost (ragiona a fondo
   su architettura, casi limite, sicurezza; verifica con test/comandi reali). Le chiamate interne (riassunti, schede fix) restano
   thinking OFF per velocità. `AgentState.think = 'on'`, `thinkActive = true`.
-- **Auto-approvazione ON di default** in tutte le modalità; restano invariati: comandi `blocked` mai eseguiti, `high_risk` sempre con
-  conferma esplicita per singola chiamata, sola lettura per i comandi read-only.
+- **Auto-approvazione ON di default** in tutte le modalità; nessun filtro sui comandi dell'agente (§3.3); nelle modalità di sola
+  lettura restano ammessi solo i comandi read-only.
 - **Comandi one-shot**: `/goal`, `/plan`, `/ask`, `/review`, `/debug`, `/grill-me` eseguono quel turno (o il loop goal) nella modalità
   indicata (`AgentState.activeCommand`), poi lo stato torna a `mode='code'`, `activeCommand=null`. `/plan` lascia `planReady` +
   `lastPlan`; `/approve` o `approvePlan()` lo eseguono. `/code` e `/boost` = messaggio normale; `/think`, `/auto`, `/save`, `/resume`

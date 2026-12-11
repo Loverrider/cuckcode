@@ -1,7 +1,8 @@
 // llama-server lifecycle: health polling, start/stop/restart, log ring buffer (no electron).
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import type { ServerState, ServerStatus, Settings } from '../../shared/types';
+import fs from 'node:fs';
+import type { ModelQuant, ServerState, ServerStatus, Settings } from '../../shared/types';
 import { isLoopbackUrl } from '../agent/security';
 import { killTree } from '../agent/shell';
 
@@ -35,6 +36,30 @@ export function startServerPort(script: string, serverUrl: string): number | nul
   if (!/^\d{1,5}$/.test(raw)) return null;
   const port = Number(raw);
   return port >= 1 && port <= 65535 ? port : null;
+}
+
+/** Relative path (under qwenRoot) of the first shard of a quant's gguf. */
+function quantModelPath(qwenRoot: string, quant: 'IQ2_S' | 'IQ3_XXS'): string {
+  return path.join(qwenRoot, 'models', `GSQ-RCO-${quant}`, `Qwen4-35B-A3B-GSQ-RCO-${quant}-abliterated-00001-of-00002.gguf`);
+}
+
+/** 'auto' -> IQ3_XXS when its gguf is present, else IQ2_S; explicit values are returned as-is. */
+export function resolveQuant(setting: ModelQuant, qwenRoot: string, exists: (p: string) => boolean): 'IQ2_S' | 'IQ3_XXS' {
+  if (setting === 'IQ2_S' || setting === 'IQ3_XXS') return setting;
+  return exists(quantModelPath(qwenRoot, 'IQ3_XXS')) ? 'IQ3_XXS' : 'IQ2_S';
+}
+
+/** powershell arguments; -Port/-Quant/-CtxSize are forwarded only to start-server.ps1 (the script declaring them). */
+export function buildStartArgs(
+  scriptPath: string,
+  opts: { port?: string | null; quant?: string | null; ctxSize?: number | null; isStartServerScript: boolean },
+): string[] {
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
+  if (!opts.isStartServerScript) return args;
+  if (opts.port) args.push('-Port', opts.port);
+  if (opts.quant) args.push('-Quant', opts.quant);
+  if (opts.ctxSize != null && Number.isFinite(opts.ctxSize) && opts.ctxSize > 0) args.push('-CtxSize', String(Math.floor(opts.ctxSize)));
+  return args;
 }
 
 export class ServerManager {
@@ -221,9 +246,15 @@ export class ServerManager {
     this.stopping = false;
     this.logs = [];
     this.partial = { out: '', err: '' };
-    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
-    const port = startServerPort(script, this.opts.getSettings().serverUrl);
-    if (port !== null) args.push('-Port', String(port));
+    const settings = this.opts.getSettings();
+    const isStartServerScript = script.toLowerCase() === 'start-server.ps1';
+    const port = startServerPort(script, settings.serverUrl);
+    const args = buildStartArgs(scriptPath, {
+      port: port !== null ? String(port) : null,
+      quant: isStartServerScript ? resolveQuant(settings.modelQuant ?? 'auto', root, fs.existsSync) : null,
+      ctxSize: settings.serverCtxSize,
+      isStartServerScript,
+    });
     const child = spawn('powershell.exe', args, {
       cwd: root,
       windowsHide: true,
@@ -287,6 +318,39 @@ export class ServerManager {
       throw new Error(`La porta ${port} è occupata da "${found.name}", non da llama-server: non lo termino.`);
     }
     return this.getStatus();
+  }
+
+  /**
+   * True once the server is online. With `allowRestart`, starts it (or restarts a managed process stuck in error or
+   * alive but silent past the starting window) and
+   * polls until online or `timeoutMs`. Never throws for an offline server.
+   */
+  async ensureOnline(opts: { timeoutMs: number; allowRestart: boolean }): Promise<boolean> {
+    let st = await this.poll();
+    if (st.state === 'online') return true;
+    if (!opts.allowRestart) return false;
+    try {
+      // 'offline' while our own process is still alive = past the starting window with /health silent: hung, restart it.
+      const hung = st.state === 'offline' && this.isManaged();
+      if ((st.state === 'error' || hung) && this.isManaged()) {
+        this.pushLog(hung ? '[cuckCoDe] server avviato ma non risponde: riavvio automatico.' : '[cuckCoDe] server in errore: riavvio automatico.');
+        await this.restart();
+      } else if (st.state === 'offline' || st.state === 'error') {
+        this.pushLog('[cuckCoDe] server offline: avvio automatico.');
+        await this.start();
+      }
+    } catch (err) {
+      this.pushLog(`[cuckCoDe] avvio automatico fallito: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+    const deadline = Date.now() + opts.timeoutMs;
+    while (Date.now() < deadline) {
+      st = await this.poll();
+      if (st.state === 'online') return true;
+      if (st.state === 'error' && !this.isManaged()) return false;
+      await new Promise((r) => setTimeout(r, Math.min(POLL_MS, Math.max(0, deadline - Date.now()))));
+    }
+    return (await this.poll()).state === 'online';
   }
 
   async restart(): Promise<ServerStatus> {

@@ -86,7 +86,7 @@ try {
   await idle();
   check('auto-approve: native.txt written without approval card', fs.existsSync(path.join(ws, 'native.txt')) && (await page.locator('[data-testid="approval-card"]').count()) === 0);
   const firstReq = mock.requests[reqBefore] ?? {};
-  check('generation request has thinking ON', firstReq.chat_template_kwargs?.enable_thinking === true && firstReq.temperature === 0.7, `kwargs=${JSON.stringify(firstReq.chat_template_kwargs)} temp=${firstReq.temperature}`);
+  check('generation request has thinking ON', firstReq.chat_template_kwargs?.enable_thinking === true && firstReq.temperature === 1.0, `kwargs=${JSON.stringify(firstReq.chat_template_kwargs)} temp=${firstReq.temperature}`);
 
   const beforeLongTurn = (await msgs()).length;
   await send('[[long-turn]]');
@@ -96,16 +96,20 @@ try {
     longTurn.filter((m) => m.kind === 'tool' && m.status === 'done').length === 45 &&
     longTurn.at(-1)?.text === '45 round completati');
 
-  // 1b. high-risk command still needs an explicit approval -> reject it
-  await send('[[cmd:git push]] pubblica');
+  // 1b. with auto-approve OFF a mutating command waits for the approval card; rejected -> it never runs.
+  // Policy (user, 11/12/2026): the agent has NO command filter; approval depends only on auto-approve. Never run a real
+  // destructive command in a test: with no filter it would really execute (an old check here launched "format C: /q").
+  await page.evaluate(() => window.cuck.agent.setAutoApprove(false));
+  await send('[[cmd:Set-Content -Path approval-probe.txt -Value x]] crea il file di prova');
   await page.waitForSelector('[data-testid="approval-card"]', { timeout: 15000 }).then(
-    () => check('approval card shown for high-risk git push', true),
-    () => check('approval card shown for high-risk git push', false),
+    () => check('approval card shown for a command when auto-approve is off', true),
+    () => check('approval card shown for a command when auto-approve is off', false),
   );
   await page.getByRole('button', { name: /Rifiuta/ }).first().click().catch(() => {});
   await idle();
-  const pushTool = (await msgs()).filter((m) => m.kind === 'tool').at(-1);
-  check('rejected high-risk command did not run', pushTool?.status === 'rejected', `status=${pushTool?.status}`);
+  const probeTool = (await msgs()).filter((m) => m.kind === 'tool').at(-1);
+  check('rejected command did not run', probeTool?.status === 'rejected' && !fs.existsSync(path.join(ws, 'approval-probe.txt')), `status=${probeTool?.status}`);
+  await page.evaluate(() => window.cuck.agent.setAutoApprove(true));
 
   // 2. changes panel sees the new file
   await page.locator('[data-testid="panel-tab-changes"]').click();
@@ -128,12 +132,6 @@ try {
   await send('[[bad-json]] prova json rotto');
   await idle();
   check('malformed JSON auto-retried -> retry.txt', fs.existsSync(path.join(ws, 'retry.txt')));
-
-  // 4. destructive command blocked even with auto-approve
-  await send('[[cmd:format C: /q]] formatta');
-  await idle();
-  const lastTool = (await msgs()).filter((m) => m.kind === 'tool').at(-1);
-  check('destructive command blocked', lastTool?.status === 'blocked', `status=${lastTool?.status}`);
 
   // 5. /plan is a one-shot read-only command: no writes, plan ready, back to coding afterwards
   await send('/plan [[write:plan.txt]] pianifica');

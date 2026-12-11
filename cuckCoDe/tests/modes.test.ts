@@ -66,8 +66,27 @@ describe('modeFromSlash / catalogue', () => {
     for (const omitted of ['/code', '/boost', '/think', '/auto', '/save', '/resume']) {
       expect(cmds).not.toContain(omitted);
     }
+    for (const added of ['/init', '/status', '/report']) {
+      const c = SLASH_COMMANDS.find((x) => x.cmd === added);
+      expect(c?.description.length).toBeGreaterThan(10);
+      expect(c?.args).toBe('');
+    }
+    expect(SLASH_COMMANDS.find((c) => c.cmd === '/review')?.args).toBe('[cosa — default: modifiche non committate]');
+    expect(SLASH_COMMANDS.find((c) => c.cmd === '/compact')?.args).toBe('[tema]');
     for (const retired of ['/think', '/auto', '/save', '/resume']) {
       expect(RETIRED_COMMANDS[retired]).toBeTruthy();
     }
+    expect(Object.keys(RETIRED_COMMANDS).sort()).toEqual(['/auto', '/resume', '/save', '/think']);
+  });
+  it('parses /init, /status, /report and /compact [tema], also mid-message', () => {
+    expect(parseSlash('/init')).toEqual({ cmd: '/init', args: '' });
+    expect(parseSlash('/status')).toEqual({ cmd: '/status', args: '' });
+    expect(parseSlash('/report')).toEqual({ cmd: '/report', args: '' });
+    expect(parseSlash('/compact sicurezza del login')).toEqual({ cmd: '/compact', args: 'sicurezza del login' });
+    expect(parseSlash('mostrami /status')).toEqual({ cmd: '/status', args: 'mostrami' });
+    expect(parseSlash('vedi src/status/report.ts e https://x.it/init')).toBeNull();
+    expect(modeFromSlash('/init')).toBeNull();
+    expect(modeFromSlash('/status')).toBeNull();
+    expect(modeFromSlash('/report')).toBeNull();
   });
 });

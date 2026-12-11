@@ -22,28 +22,28 @@ export interface SamplingParams extends SamplingPreset {
 
 export const DEFAULT_NCTX = 16384;
 /** Soft `<think>` budget of critical (deep) steps: turn start, debug/plan/boost, /goal audit, after errors/reads/truncations. */
-export const DEEP_REASONING_BUDGET = 8192;
+export const DEEP_REASONING_BUDGET = 12288;
 /** Soft `<think>` budget of mechanical (lean) thinking steps: after a successful run_command / update_todo / write_file. */
-export const LEAN_REASONING_BUDGET = 4096;
+export const LEAN_REASONING_BUDGET = 6144;
 /** Budget used when the caller does not choose one (e.g. the explorer's final report). */
 export const DEFAULT_REASONING_BUDGET = DEEP_REASONING_BUDGET;
 export const DEFAULT_REASONING_BUDGET_MESSAGE =
   'I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.';
 
-const ANSWER_HEADROOM_TOKENS = 1024;
+const ANSWER_HEADROOM_TOKENS = 2048;
 
 /**
- * Thinking (design/reasoning) keeps Qwen's recommended preset. Non-thinking (mechanical) steps write tool calls, code
- * and JSON with a heavily quantized model (IQ2_S): a low temperature + min_p cut rare-token noise on identifiers,
- * braces and JSON keys. NEITHER preset applies any logit penalty (no presence/repeat/frequency penalty, no DRY):
- * code legitimately repeats brackets, boilerplate, paths and long macro names. Runaway reasoning is handled by the
- * native soft reasoning budget and by `StreamLoopGuard`, never by penalizing logits.
+ * Official Qwen4 model-card presets. Thinking: temperature 1.0, top_p 0.95, top_k 20, min_p 0. Non-thinking:
+ * temperature 0.7, top_p 0.8, top_k 20, min_p 0. NEITHER preset applies any logit penalty (no presence/repeat/frequency
+ * penalty, no DRY) ON PURPOSE: the card suggests presence_penalty 1.5 for non-thinking, but penalties corrupt long
+ * identifiers, paths and macro names in code, which legitimately repeats brackets and boilerplate. Runaway reasoning
+ * is handled by the native soft reasoning budget and by `StreamLoopGuard`, never by penalizing logits.
  *
  * No artificial per-step max_tokens cap is imposed here: generation can use the full free context window (`nCtx`).
  */
 export function getSampling(thinking: boolean): SamplingPreset {
-  if (thinking) return { temperature: 0.6, top_p: 0.95, top_k: 20 };
-  return { temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 };
+  if (thinking) return { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0 };
+  return { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0 };
 }
 
 /**
@@ -68,9 +68,10 @@ export function clampReasoningBudget(
   if (desired === -1) return undefined;
   if (desired === 0) return 0;
   const target = desired != null && Number.isFinite(desired) && desired > 0 ? Math.floor(desired) : DEFAULT_REASONING_BUDGET;
-  const headroomCap =
-    maxTokens > ANSWER_HEADROOM_TOKENS + 256 ? maxTokens - ANSWER_HEADROOM_TOKENS : Math.max(128, Math.floor(maxTokens * 0.75));
-  return Math.min(target, headroomCap);
+  // Reserve room for the tool call / final answer so a long reasoning can never starve (truncate) it.
+  const headroom = Math.max(ANSWER_HEADROOM_TOKENS, Math.floor(maxTokens * 0.35));
+  if (maxTokens - headroom < 256) return Math.max(128, Math.floor(maxTokens * 0.5));
+  return Math.min(target, maxTokens - headroom);
 }
 
 export function buildSampling(

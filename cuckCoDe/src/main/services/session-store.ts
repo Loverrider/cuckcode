@@ -54,7 +54,15 @@ export class SessionStore {
     await fsp.mkdir(this.dirFor(root), { recursive: true });
     const target = this.fileFor(root, name);
     const tmp = `${target}.tmp`;
-    await fsp.writeFile(tmp, JSON.stringify(file), 'utf8');
+    // Flushed before the rename: after a power loss at night an unflushed file can read back as zeros (seen on 11/12),
+    // which would make the autosave of an unattended /goal unrecoverable.
+    const fh = await fsp.open(tmp, 'w');
+    try {
+      await fh.writeFile(JSON.stringify(file), 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
     await fsp.rename(tmp, target);
     return this.toInfo(file);
   }

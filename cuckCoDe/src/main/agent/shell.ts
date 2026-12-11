@@ -45,8 +45,14 @@ export function killTree(child: ChildProcess | number): void {
   }
 }
 
+/**
+ * `-ExecutionPolicy Bypass` applies to this child process only (never written to the system): on Windows clients the
+ * default policy is Restricted, so `npm test` resolves to npm.ps1 and fails with PSSecurityException — measured in
+ * the Qwen4 benchmark, where every first `npm test` of the agent failed and cost a recovery step. The agent can
+ * already run any command (behind approvals), so this widens nothing.
+ */
 export function powerShellArgs(command: string): string[] {
-  return ['-NoProfile', '-NonInteractive', '-Command', `${PS_PREFIX}${command}`];
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `${PS_PREFIX}${command}`];
 }
 
 export function runPowerShell(command: string, opts: ShellOptions): Promise<ShellResult> {

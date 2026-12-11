@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 // @ts-ignore - plain JS module without type declarations
 import * as mockModule from '../../scripts/mock-llama.mjs';
-import { AgentRunner } from '../../src/main/agent/agent-runner';
+import { AgentRunner, type AgentRunnerOptions } from '../../src/main/agent/agent-runner';
 import { ChatStore } from '../../src/main/services/chat-store';
 import { GitService } from '../../src/main/services/git-service';
 import { DEFAULT_SETTINGS } from '../../src/main/services/settings-store';
@@ -86,6 +86,8 @@ export interface HarnessOptions {
   vaultRoot?: string;
   /** Optional override for run_command idle/no-output watchdog in ms (deterministic tests). */
   commandIdleTimeoutMs?: number;
+  /** Extra AgentRunner options (e.g. ensureServerOnline, goalBackoffMs for the night-shift tests). */
+  runnerOptions?: Partial<AgentRunnerOptions>;
 }
 
 export function createHarness(mock: MockLlama, overrides: Partial<Settings> = {}, extra: HarnessOptions = {}): Harness {
@@ -132,6 +134,7 @@ export function createHarness(mock: MockLlama, overrides: Partial<Settings> = {}
     git: gitService,
     getModelAlias: () => 'qwen4-mock',
     commandIdleTimeoutMs: extra.commandIdleTimeoutMs,
+    ...extra.runnerOptions,
   });
   const messages = () => runner.getMessages();
   return {

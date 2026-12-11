@@ -67,12 +67,12 @@ describe('startServerPort', () => {
 describe('ServerManager.start spawn arguments', () => {
   it('appends -Port taken from serverUrl for start-server.ps1', async () => {
     const args = await startWith('http://127.0.0.1:8123', 'start-server.ps1');
-    expect(args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', expect.stringMatching(/start-server\.ps1$/), '-Port', '8123']);
+    expect(args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', expect.stringMatching(/start-server\.ps1$/), '-Port', '8123', '-Quant', 'IQ2_S']);
   });
 
   it('does not pass -Port when serverUrl has no explicit port', async () => {
     const args = await startWith('http://127.0.0.1', 'start-server.ps1');
-    expect(args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', expect.stringMatching(/start-server\.ps1$/)]);
+    expect(args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', expect.stringMatching(/start-server\.ps1$/), '-Quant', 'IQ2_S']);
   });
 
   it('leaves the arguments untouched for any other script', async () => {

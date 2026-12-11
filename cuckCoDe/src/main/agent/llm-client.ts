@@ -55,6 +55,8 @@ export interface StreamParams {
   maxTokens?: number;
   /** Optional override for llama-server soft thinking budget (-1 disables, 0 ends immediately). */
   reasoningBudget?: number | null;
+  /** Qwen4 template `reasoning_effort` (sent only when thinking is on; undefined = template default 'high'). */
+  reasoningEffort?: 'high' | 'xhigh';
   signal?: AbortSignal;
   /** Visible deltas (inline <think> moved to reasoning, <tool_call> blocks hidden), throttled ~40 ms. */
   onDelta?: (d: { text?: string; reasoning?: string }) => void;
@@ -108,7 +110,8 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
     top_p: sampling.top_p,
     top_k: sampling.top_k,
     max_tokens: sampling.max_tokens,
-    chat_template_kwargs: { enable_thinking: p.thinking },
+    // reasoning_effort is only valid with thinking on (the template raises otherwise).
+    chat_template_kwargs: p.thinking && p.reasoningEffort ? { enable_thinking: true, reasoning_effort: p.reasoningEffort } : { enable_thinking: p.thinking },
   };
   // Never any logit penalty on the wire (presence/repeat/frequency/DRY): see sampling.ts.
   if (sampling.min_p !== undefined) body.min_p = sampling.min_p;

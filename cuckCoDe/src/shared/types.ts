@@ -6,6 +6,9 @@ export type ThinkSetting = 'auto' | 'on' | 'off';
 export type ThemeSetting = 'system' | 'light' | 'dark';
 export type DiffViewMode = 'inline' | 'split';
 
+export type ModelQuant = 'auto' | 'IQ2_S' | 'IQ3_XXS';
+export type ReasoningEffort = 'high' | 'xhigh';
+
 export interface Settings {
   theme: ThemeSetting;
   /** Folder containing start-server.ps1. '' = auto-detect. */
@@ -22,6 +25,19 @@ export interface Settings {
   goalAutoApprove: boolean;
   /** Run the isolated read-only Fresh-Eyes Auditor before /goal accepts GOAL_COMPLETE (default true). */
   goalFreshEyesAudit: boolean;
+  /** Night shift: unattended /goal survives transient failures (server restart + retry, loop recovery) instead of stopping. */
+  goalAutoRecover: boolean;
+  /** Night shift: commit a checkpoint on a dedicated `cuck/goal-*` branch after every completed checklist item (git repos with a clean tree only). */
+  goalCheckpointCommits: boolean;
+  /** Night shift: minutes before a /goal deadline when the agent switches to wrap-up (finish, verify, report). 10–120. */
+  goalWrapUpMinutes: number;
+  // ---- Model (Qwen4-35B-A3B on llama-server)
+  /** Quant passed to start-server.ps1 (-Quant). 'auto' = IQ3_XXS when its GGUF exists, else IQ2_S. */
+  modelQuant: ModelQuant;
+  /** Context passed to start-server.ps1 (-CtxSize). 8192–262144. */
+  serverCtxSize: number;
+  /** Qwen4 chat-template reasoning effort for thinking steps (kept constant per conversation for KV-cache reuse). */
+  reasoningEffort: ReasoningEffort;
   /** 0.5–0.9 fraction of n_ctx that triggers auto-compaction. */
   compactThreshold: number;
   commandTimeoutSec: number;
@@ -328,6 +344,14 @@ export interface GoalState {
   phase: GoalPhase;
   worktreePath: string | null;
   startedAt: number;
+  /** Night shift: epoch ms by which the goal must be wrapped up and reported (null = no deadline). */
+  deadline?: number | null;
+  /** Night shift: recoveries performed (server restarts, loop recoveries) during this goal. */
+  recoveries?: number;
+  /** Night shift: checkpoint branch (`cuck/goal-*`) holding one commit per completed checklist item. */
+  checkpointBranch?: string | null;
+  /** Night shift: final report written at the end of the goal (workspace-relative path). */
+  reportPath?: string | null;
 }
 
 export interface ContextUsage {

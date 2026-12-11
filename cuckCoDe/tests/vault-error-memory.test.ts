@@ -146,6 +146,21 @@ describe('FailureTracker (failed -> fixed)', () => {
     expect(t.recordSuccess('npm run build', 'ok')).toBeNull(); // already consumed
   });
 
+  it('the same command re-run with a leading cd or a different output filter is still the same command', () => {
+    const ws = 'C:\\Users\\u\\Temp\\runs\\sheet';
+    const t = new FailureTracker();
+    t.recordFailure(`cd ${ws}; npm test 2>&1 | Select-Object -Last 40`, 'AssertionError [ERR_ASSERTION]: expected 3 got 2');
+    t.recordFailure(`Set-Location "${ws}"; npm test > testout.txt 2>&1; $LASTEXITCODE`, 'error: boom');
+    expect(t.unresolved()).toHaveLength(1); // one form: "npm test"
+    t.recordEdit('src/evaluator.js', 4, 1);
+    expect(t.recordSuccess(`cd ${ws}; npm test 2>&1 | Select-String -Pattern "# (pass|fail)"`, '# pass 38')).not.toBeNull();
+    expect(t.unresolved()).toEqual([]);
+    // real arguments are not dropped: a different test file stays a different command
+    t.recordFailure('node --test test/a.test.js', 'error: a');
+    t.recordFailure('node --test test/b.test.js', 'error: b');
+    expect(t.unresolved()).toHaveLength(2);
+  });
+
   it('edits made before the failure do not count; non-error output is not tracked; reset clears', () => {
     const t = new FailureTracker();
     t.recordEdit('a.ts');

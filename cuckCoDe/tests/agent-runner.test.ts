@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentEvent, GoalPhase } from '../src/shared/types';
 import { RETIRED_COMMANDS } from '../src/shared/modes';
 import { UNTRUSTED_PREFIX } from '../src/main/agent/security';
+import { trimOldToolOutputs } from '../src/main/agent/context';
 import { errorSignature } from '../src/main/vault/error-memory';
 import { createHarness, startMockLlama, waitFor, type Harness, type MockLlama } from './helpers/harness';
 import { createFixtureVault, manualSnapshot, type FixtureVault } from './helpers/vault-fixture';
@@ -65,7 +66,8 @@ describe('tool calling: native, fallback, XML', () => {
   });
 
   it('finishes a goal past the old 30 cycles, including its audit', async () => {
-    const h = setup();
+    // 31 text-only cycles are "no progress" for the night-shift watch: this test pins the legacy loop (no auto-recovery).
+    const h = setup({ goalAutoRecover: false });
     await h.runner.submit('/goal [[long-goal]]');
     expect(h.runner.getState().goal).toMatchObject({ phase: 'done', cycle: 33 });
   });
@@ -93,9 +95,8 @@ describe('tool calling: native, fallback, XML', () => {
     const first = mock.requests[0];
     expect(first).toMatchObject({ stream: true, tool_choice: 'auto', model: 'qwen4-mock' });
     expect(first.tools?.map((t) => t.function.name)).toEqual(expect.arrayContaining(['read_file', 'write_file', 'edit_file', 'run_command']));
-    expect(first.chat_template_kwargs).toEqual({ enable_thinking: true });
-    expect(first).toMatchObject({ temperature: 0.6, top_p: 0.95, top_k: 20 });
-    expect(first.min_p).toBeUndefined();
+    expect(first.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: 'high' });
+    expect(first).toMatchObject({ temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0 });
     expect(first.presence_penalty).toBeUndefined();
     expect(first.max_tokens).toBeGreaterThanOrEqual(256);
     expect(first.max_tokens).toBeLessThanOrEqual(h.nCtx.value ?? 16384);
@@ -192,9 +193,8 @@ describe('thinking and reasoning', () => {
     expect(h.runner.getState()).toMatchObject({ think: 'on', thinkActive: true });
     await h.runner.submit('spiegami questo codice');
     const req = mock.requests[0];
-    expect(req.chat_template_kwargs).toEqual({ enable_thinking: true });
-    expect(req).toMatchObject({ temperature: 0.6, top_p: 0.95, top_k: 20 });
-    expect(req.min_p).toBeUndefined();
+    expect(req.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: 'high' });
+    expect(req).toMatchObject({ temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0 });
     expect(req.max_tokens).toBeGreaterThan(8192);
     expect(req.max_tokens).toBeLessThanOrEqual(h.nCtx.value ?? 16384);
     expect(req.presence_penalty).toBeUndefined();
@@ -591,6 +591,37 @@ describe('compaction', () => {
     expect(mock.requests.some((r) => r.tools === undefined)).toBe(true); // the summary request
     expect(h.assistants().length).toBe(6); // every turn still got its answer
     expect(h.runner.getState().context.max).toBe(1200);
+  });
+
+  it('hysteresis: stage 1 (trim old tool outputs) ends a compaction only if it frees real room, else the summary runs', async () => {
+    type Msg = { role: 'user' | 'assistant' | 'tool'; content: string; tool_calls?: unknown[]; tool_call_id?: string; name?: string };
+    type Internals = { messages: Msg[]; usedTokens(): number; compact(force: boolean, signal: AbortSignal): Promise<boolean> };
+    const big = 'riga di output del comando con dati utili\n'.repeat(900); // ~37k chars, trimmed to 600 by stage 1
+    const history = (): Msg[] => {
+      const out: Msg[] = [{ role: 'user', content: 'sistema il modulo' }];
+      for (let i = 0; i < 4; i++) {
+        out.push({ role: 'assistant', content: '', tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'read_file', arguments: `{"path":"f${i}.js"}` } }] });
+        out.push({ role: 'tool', tool_call_id: `c${i}`, name: 'read_file', content: i < 2 ? big : 'ok' });
+      }
+      out.push({ role: 'assistant', content: 'fatto' });
+      return out;
+    };
+    const run = async (ratioAfterStage1: number): Promise<{ summaryCalls: number }> => {
+      const h = setup({ compactThreshold: 0.72 });
+      const r = h.runner as unknown as Internals;
+      r.messages = trimOldToolOutputs(history() as never).messages as Msg[];
+      const usedAfterTrim = r.usedTokens();
+      r.messages = history();
+      expect(r.usedTokens() / usedAfterTrim).toBeGreaterThan(2); // stage 1 really frees a lot of tokens
+      h.nCtx.value = Math.round(usedAfterTrim / ratioAfterStage1); // before stage 1 the usage is far above 0.72
+      const before = mock.requests.length;
+      expect(await r.compact(false, new AbortController().signal)).toBe(true);
+      return { summaryCalls: mock.requests.slice(before).filter((q) => q.tools === undefined).length };
+    };
+    // stage 1 leaves 65%: under the 72% threshold but above the 57% low-water mark -> the LLM summary must run
+    expect((await run(0.65)).summaryCalls).toBe(1);
+    // stage 1 leaves 45%: below the low-water mark -> stage 1 alone is enough, no summary request
+    expect((await run(0.45)).summaryCalls).toBe(0);
   });
 
   it('falls back to dropping old messages when the summary request fails', async () => {

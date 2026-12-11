@@ -36,16 +36,19 @@ export interface SlashCommand {
 /** Coding with deep thinking + rigorous verification is the default: no /code, /boost, /think, /auto.
  *  Chats auto-save: no /save, /resume. Mode commands are one-shot (the next message is normal coding again). */
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
-  { cmd: '/goal', args: '<obiettivo>', description: 'Lavora in autonomia a più cicli, con checklist e auto-audit' },
+  { cmd: '/goal', args: '[--entro HH:MM | --ore N] <obiettivo>', description: 'Lavora in autonomia anche tutta la notte: checklist, recupero errori, checkpoint git e report finale' },
   { cmd: '/no-question', args: '<richiesta>', description: 'Esegue in autonomia adattandosi al contesto, senza fare domande' },
   { cmd: '/plan', args: '<task>', description: 'Prepara un piano senza modificare nulla, poi /approve' },
   { cmd: '/approve', args: '', description: 'Esegui il piano appena preparato' },
   { cmd: '/ask', args: '<domanda>', description: 'Domanda sulla codebase, senza modifiche' },
-  { cmd: '/review', args: '[cosa]', description: 'Revisione di codice e sicurezza, senza modifiche' },
+  { cmd: '/review', args: '[cosa — default: modifiche non committate]', description: 'Revisione di codice e sicurezza con verdetto, senza modifiche' },
   { cmd: '/debug', args: '<problema>', description: 'Riproduci, trova la causa radice, fix minimo, verifica' },
   { cmd: '/grill-me', args: '[tema]', description: 'Intervista sui requisiti prima di scrivere codice' },
   { cmd: '/remember', args: '<nota>', description: 'Salva una preferenza, decisione o fatto nella memoria persistente' },
-  { cmd: '/compact', args: '', description: 'Compatta subito il contesto' },
+  { cmd: '/init', args: '', description: 'Esplora il progetto, verifica i comandi reali e scrive CUCK.md (memoria di progetto)' },
+  { cmd: '/compact', args: '[tema]', description: 'Compatta subito il contesto, con attenzione al tema indicato' },
+  { cmd: '/status', args: '', description: 'Mostra modello, contesto, velocità, modalità, checklist e memoria di progetto' },
+  { cmd: '/report', args: '', description: 'Mostra l’ultimo report del /goal di questo progetto' },
   { cmd: '/clear', args: '', description: 'Nuova chat nello stesso progetto' },
   { cmd: '/stop', args: '', description: 'Ferma subito l’agente' },
 ] as const;

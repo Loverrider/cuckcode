@@ -32,6 +32,7 @@ import type { GoalNoteSpec, VaultService } from '../vault/vault-service';
 import { buildDecisionDraft, buildFixDraft, buildFixSummaryRequest, fallbackFixSummary, parseFixSummary } from '../vault/writeback';
 import type { ChatMessage, WireToolCall } from './chat-types';
 import {
+  buildGoalCompactionSummary,
   buildSummaryMessage,
   buildSummaryRequest,
   calibrationFrom,
@@ -49,14 +50,33 @@ import {
   GOAL_COMPLETE,
   buildGoalAuditPrompt,
   buildGoalContinuePrompt,
+  buildGoalRecoveryPrompt,
+  buildGoalBlockedChallengePrompt,
   buildGoalStartPrompt,
+  buildGoalWrapUpPrompt,
+  buildInitPrompt,
+  buildReviewPrompt,
   buildSystemPrompt,
   buildVerificationGatePrompt,
+  renderProjectMemoryBlock,
   stripGoalMarkers,
 } from './prompts';
+import { loadProjectMemory, normalizeProjectMemory, type ProjectMemory } from './project-memory';
+import {
+  classifyTurnFailure,
+  GoalProgressWatch,
+  HARD_STOP_GRACE_MS,
+  hardStopDue,
+  parseGoalArgs,
+  RecoveryBudget,
+  wrapUpDue,
+  type GoalProgress,
+  type TurnFailureKind,
+} from './goal-guard';
+import { buildGoalReport, ensureReportsExcluded, writeGoalReport, writeGoalProgressReport, removeGoalProgressReport, formatDuration, stripLeadingCd, type GoalReportCheckpoint } from './goal-report';
 import { DEFAULT_NCTX } from './sampling';
 import { REASONING_CAP_CHARS, type LoopChannel, type LoopReason } from './stream-loop-guard';
-import { isAllowlistedBuildCommand, isReadOnlyCommand, wrapUntrusted } from './security';
+import { isAllowlistedBuildCommand, isLoopbackUrl, isReadOnlyCommand, wrapUntrusted } from './security';
 import { decideStepThinking, splitThink, type ThinkInput } from './thinking';
 import { normalizeToolCalls, toWireToolCall, type ParsedToolCall } from './tool-parser';
 import { formatExplorerResult, runExplorer } from './explorer';
@@ -119,9 +139,19 @@ export interface AgentRunnerOptions {
   onChatChanged?(): void;
   /** Optional override for run_command idle/no-output watchdog in ms (deterministic tests). */
   commandIdleTimeoutMs?: number;
+  /**
+   * Night shift: brings llama-server back online (restart + wait for /health) and resolves true when it is ready.
+   * Without it, /goal only probes `serverUrl()/health` between retries.
+   */
+  ensureServerOnline?(timeoutMs: number): Promise<boolean>;
+  /** Night shift: override of the waits between server probes during an outage (deterministic tests). */
+  goalBackoffMs?: readonly number[];
 }
 
 const MAX_JSON_RETRIES = 2;
+/** Max time `ensureServerOnline` gets to restart llama-server and load the model. */
+const SERVER_ONLINE_TIMEOUT_MS = 180_000;
+const SERVER_PROBE_TIMEOUT_MS = 3_000;
 const TOOL_PREVIEW_CHARS = 4000;
 /** Files larger than this are not snapshotted before the first edit (stub baseline / auditor diff). */
 const BASELINE_MAX_BYTES = 1_500_000;
@@ -131,11 +161,20 @@ const AUDIT_DIFF_MAX_FILES = 12;
 const MAX_STUB_NUDGES = 2;
 /** /goal compacts a bit earlier: IQ2_S attention degrades past ~65–70% of the window on long autonomous runs. */
 const GOAL_COMPACT_THRESHOLD_CAP = 0.62;
+/** A compaction must bring the context this far below the threshold (KV-cache friendly: rare, large compactions). */
+const COMPACT_HYSTERESIS = 0.15;
+const COMPACT_LOW_WATER_MIN = 0.3;
+/** Reasoning kept in the history between tool rounds (head + tail of the hypothesis); the UI keeps the full text. */
+const KEPT_REASONING_MAX_CHARS = 2400;
+/** The /goal specification pinned verbatim at the top of every compaction summary. */
+const GOAL_PIN_MAX_CHARS = 12_000;
+export const GOAL_PIN_HEADER = '[OBIETTIVO /GOAL — testo integrale, conservato a ogni compattazione: è la specifica di riferimento]';
 const TAIL_MESSAGES = 6;
 const SAVE_DEBOUNCE_MS = 400;
 const BUSY_TEXT = 'L’agente è occupato: attendi la fine del turno oppure usa /stop.';
 export const SWITCH_BLOCKED_TEXT = "Ferma l'agente prima di cambiare chat.";
-const DEFAULT_REVIEW_PROMPT = 'Esegui una revisione di codice e sicurezza delle modifiche correnti del workspace (git diff) e dei file più rilevanti.';
+/** /report shows at most this many characters of the report in chat. */
+const REPORT_SHOW_MAX_CHARS = 20_000;
 const DEFAULT_GRILL_PROMPT = 'Intervistami sui requisiti di questo progetto prima di scrivere codice.';
 const CODE_FILE_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|ps1|psm1|bat|cmd|sh|cs|rs|go|java|kt|c|cpp|h|hpp|lua|luau|html?|css|scss|sass|vue|svelte|sql|rb|php|swift|json)$/i;
 const ANTI_SIMPLIFY_ERROR_HINT =
@@ -505,11 +544,33 @@ interface TurnOutcome {
   text: string;
   aborted: boolean;
   failed: boolean;
+  /** Set with `failed`: why the turn failed (night shift recovery picks the strategy from it). */
+  failureKind?: TurnFailureKind;
+  failureMessage?: string;
+}
+
+/** Night shift: git checkpoint state of one /goal (one commit per completed checklist item on a dedicated branch). */
+interface GoalCheckpointState extends GoalReportCheckpoint {
+  enabled: boolean;
+  startCommit: string | null;
+  /** Titles of the items already covered by a checkpoint (or done before the goal started). */
+  committedDone: Set<string>;
+}
+
+/** A turn-level loop (same reads/errors/truncations repeated): recoverable by changing strategy. */
+class TurnLoopError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TurnLoopError';
+  }
 }
 
 function isAbort(err: unknown, signal?: AbortSignal): boolean {
   return signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
 }
+
+/** Night shift: longest gap between two rewrites of the live goal report inside one long cycle. */
+const GOAL_PROGRESS_INTERVAL_MS = 5 * 60_000;
 
 export class AgentRunner {
   private messages: ChatMessage[] = [];
@@ -533,11 +594,19 @@ export class AgentRunner {
   private baseSystemKey = '';
   private baseVaultText = '';
   private baseTodosSig = '';
+  /** CUCK.md / AGENTS.md / CLAUDE.md snapshot taken at turn start; its signature is part of baseSystemKey. */
+  private projectMemory: ProjectMemory | null = null;
   // ---- Vault Brain & long-horizon memory state
   private vaultText = '';
   private memoryRecallText = '';
   private turnWorkingMemoryText = '';
   private turnResumeText = '';
+  /**
+   * Checklist block frozen at the first request of the turn. Re-rendering it after every update_todo would change the
+   * last user message mid-turn and force llama-server to re-process every tool round after it (measured: ~45% of the
+   * requests re-evaluated >2k prompt tokens). The update_todo tool result already reports the fresh state.
+   */
+  private turnTodosText: string | null = null;
   private readonly workingMemory = new SessionWorkingMemory();
   private readonly tracker = new FailureTracker();
   private readonly touched = new Map<string, { added: number; deleted: number }>();
@@ -551,6 +620,14 @@ export class AgentRunner {
   private commandLog: string[] = [];
   private goalNote: GoalNoteSpec | null = null;
   private doneTodoTitles = new Set<string>();
+  // ---- Night shift (/goal non presidiato)
+  private goalCheckpoint: GoalCheckpointState | null = null;
+  /** Night shift: rewrites the crash-safe live report of the running goal (null outside /goal). */
+  private goalProgressWriter: (() => Promise<void>) | null = null;
+  private goalProgressAt = 0;
+  private goalProgressDone = -1;
+  /** The goal deadline (+ grace) cut the run: the abort is not reported as a user stop. */
+  private goalDeadlineHit = false;
 
   constructor(private readonly opts: AgentRunnerOptions) {
     this.sessions = new SessionStore(opts.sessionsDir);
@@ -713,10 +790,11 @@ export class AgentRunner {
     }
   }
 
-  async compactNow(): Promise<void> {
+  /** `focus` (optional, /compact [tema]) steers the stage-2 summary towards a topic. */
+  async compactNow(focus?: string): Promise<void> {
     if (this.state.running) return this.notice('warn', BUSY_TEXT);
     await this.work(async (signal) => {
-      await this.compact(true, signal);
+      await this.compact(true, signal, focus);
     });
   }
 
@@ -751,6 +829,7 @@ export class AgentRunner {
     this.lastPromptTokens = null;
     this.turnWorkingMemoryText = '';
     this.turnResumeText = '';
+    this.turnTodosText = null;
     this.workingMemory.reset();
     this.workingMemory.hydrateFromUi(this.ui);
     this.tracker.reset();
@@ -862,6 +941,7 @@ export class AgentRunner {
     this.memoryRecallText = '';
     this.turnWorkingMemoryText = '';
     this.turnResumeText = '';
+    this.turnTodosText = null;
     this.workingMemory.reset();
     this.baseSystemPrompt = null;
     this.baseSystemKey = '';
@@ -1002,12 +1082,22 @@ export class AgentRunner {
   private async handleSlash(cmd: string, args: string): Promise<void> {
     switch (cmd) {
       case '/goal':
-        if (!args) return this.notice('warn', 'Uso: /goal <obiettivo da raggiungere>');
-        return this.startGoal(args);
+        if (!args) return this.notice('warn', 'Uso: /goal [--entro HH:MM | --ore N] <obiettivo da raggiungere>');
+        {
+          const parsed = parseGoalArgs(args, new Date());
+          if (!parsed.text) return this.notice('warn', 'Uso: /goal [--entro HH:MM | --ore N] <obiettivo da raggiungere>');
+          return this.startGoal(parsed.text, null, parsed.deadline);
+        }
       case '/approve':
         return this.approvePlan();
       case '/compact':
-        return this.compactNow();
+        return this.compactNow(args || undefined);
+      case '/init':
+        return this.initProject();
+      case '/status':
+        return this.showStatus();
+      case '/report':
+        return this.showReport();
       case '/clear':
         return this.clear();
       case '/remember': {
@@ -1038,7 +1128,7 @@ export class AgentRunner {
         const mode = modeFromSlash(cmd);
         if (!mode) return this.notice('warn', `Comando sconosciuto: ${cmd}. Comandi disponibili nell’autocompletamento (/).`);
         // One-shot: this run uses `mode`, then the state returns to code.
-        const prompt = args || (mode === 'review' ? DEFAULT_REVIEW_PROMPT : mode === 'grill' ? DEFAULT_GRILL_PROMPT : '');
+        const prompt = args || (mode === 'review' ? buildReviewPrompt(await this.isGitWorkspace()) : mode === 'grill' ? DEFAULT_GRILL_PROMPT : '');
         if (!prompt) {
           const hint = SLASH_COMMANDS.find((c) => c.cmd === cmd)?.args ?? '<testo>';
           return this.notice('warn', `Uso: ${cmd} ${hint}`);
@@ -1046,6 +1136,84 @@ export class AgentRunner {
         return this.runUser(prompt, { showUser: true, displayText: args ? `${cmd} ${args}` : cmd }, mode);
       }
     }
+  }
+
+  private async isGitWorkspace(): Promise<boolean> {
+    const root = this.opts.getRoot();
+    return Boolean(root && (await this.opts.git.toplevel(root).catch(() => null)));
+  }
+
+  /** /init: one-shot code turn that verifies the real commands and writes/updates CUCK.md. */
+  private async initProject(): Promise<void> {
+    const root = this.opts.getRoot();
+    if (!root) return this.notice('warn', 'Apri prima una cartella di progetto: /init scrive CUCK.md nella sua root.');
+    let existing: string | null = null;
+    try {
+      existing = normalizeProjectMemory(fs.readFileSync(path.join(root, 'CUCK.md'), 'utf8'), 4000);
+    } catch {
+      existing = null;
+    }
+    return this.runUser(buildInitPrompt(existing), { showUser: true, displayText: '/init' });
+  }
+
+  /** /status: local snapshot, no LLM call. */
+  private showStatus(): void {
+    this.refreshContext();
+    const s = this.opts.getSettings();
+    const c = this.state.context;
+    const st = todoStats(this.state.todos);
+    const hhmm = (ms: number): string => {
+      const d = new Date(ms);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+    const lines = [
+      'Stato cuckCoDe',
+      `- Modello: ${this.opts.getModelAlias?.() ?? 'n/d'} · quant ${s.modelQuant} · ragionamento ${s.reasoningEffort}`,
+      `- Contesto: ${c.used} / ${c.max} token (${c.pct}%) · compattazioni: ${c.compactions}`,
+      `- Velocità: ${this.state.tokPerSec != null ? `${this.state.tokPerSec.toFixed(1)} tok/s` : 'n/d'}`,
+      `- Modalità: ${this.state.mode}`,
+      `- Checklist: ${st.done}/${st.total}`,
+    ];
+    const g = this.state.goal;
+    if (g) {
+      const parts = [`fase ${g.phase}`, `ciclo ${g.cycle}/${g.maxCycles > 0 ? g.maxCycles : '∞'}`, `recuperi ${g.recoveries ?? 0}`];
+      if (g.deadline) parts.push(`scadenza ${hhmm(g.deadline)}`);
+      if (g.reportPath) parts.push(`report ${g.reportPath}`);
+      lines.push(`- Goal: ${parts.join(' · ')}`);
+    }
+    const mem = loadProjectMemory(this.opts.getRoot());
+    lines.push(`- Memoria di progetto: ${mem ? `${mem.file} (${mem.text.length} caratteri)` : 'nessuna'}`);
+    this.addSystem('info', lines.join('\n'));
+  }
+
+  /** /report: shows the last /goal report of this project (goal.reportPath, else the newest `.cuckcode/reports/goal-*.md`). */
+  private async showReport(): Promise<void> {
+    const root = this.opts.getRoot();
+    const none = (): void => this.notice('info', 'Nessun report /goal in questo progetto.');
+    if (!root) return none();
+    const dir = path.join(root, '.cuckcode', 'reports');
+    const inDir = (p: string): boolean => path.dirname(path.resolve(p)) === path.resolve(dir);
+    let file: string | null = null;
+    const hinted = this.state.goal?.reportPath ? path.resolve(root, this.state.goal.reportPath) : null;
+    if (hinted && inDir(hinted) && fs.existsSync(hinted)) file = hinted;
+    if (!file) {
+      const names = (await fs.promises.readdir(dir).catch(() => [] as string[])).filter((n) => /^goal-.+\.md$/i.test(n));
+      const stamped = await Promise.all(
+        names.map(async (n) => ({ n, t: (await fs.promises.stat(path.join(dir, n)).catch(() => null))?.mtimeMs ?? 0 })),
+      );
+      stamped.sort((a, b) => b.t - a.t || (a.n < b.n ? 1 : -1));
+      if (stamped[0]) file = path.join(dir, stamped[0].n);
+    }
+    if (!file) return none();
+    let text: string;
+    try {
+      text = await fs.promises.readFile(file, 'utf8');
+    } catch {
+      return none();
+    }
+    const rel = path.relative(root, file).split(path.sep).join('/');
+    this.addSystem('info', `Report /goal: ${rel}`);
+    this.addSystem('info', text.length > REPORT_SHOW_MAX_CHARS ? `${text.slice(0, REPORT_SHOW_MAX_CHARS)}\n[… report troncato: file completo in ${rel}]` : text);
   }
 
   // ------------------------------------------------------------ run orchestration
@@ -1058,10 +1226,11 @@ export class AgentRunner {
     const run = (async () => {
       try {
         await fn(ctl.signal);
-        if (ctl.signal.aborted) this.addSystem('info', 'Interrotto dall’utente.');
+        if (ctl.signal.aborted && !this.goalDeadlineHit) this.addSystem('info', 'Interrotto dall’utente.');
       } catch (err) {
-        if (isAbort(err, ctl.signal)) this.addSystem('info', 'Interrotto dall’utente.');
-        else this.addSystem('error', (err as Error).message);
+        if (isAbort(err, ctl.signal)) {
+          if (!this.goalDeadlineHit) this.addSystem('info', 'Interrotto dall’utente.');
+        } else this.addSystem('error', (err as Error).message);
       } finally {
         this.abortCtl = null;
         for (const [id, resolve] of [...this.approvals]) {
@@ -1112,9 +1281,10 @@ export class AgentRunner {
   }
 
   // ------------------------------------------------------------ goal loop
-  private startGoal(goalText: string, note: GoalNoteSpec | null = null): Promise<void> {
+  private startGoal(goalText: string, note: GoalNoteSpec | null = null, deadline: number | null = null): Promise<void> {
     return this.work(async (signal) => {
       const settings = this.opts.getSettings();
+      this.goalDeadlineHit = false;
       this.state.mode = 'goal';
       this.state.activeCommand = 'goal';
       this.state.planReady = false;
@@ -1151,6 +1321,10 @@ export class AgentRunner {
         phase: 'working' as GoalPhase,
         worktreePath,
         startedAt: Date.now(),
+        deadline,
+        recoveries: 0,
+        checkpointBranch: null as string | null,
+        reportPath: null as string | null,
       };
       this.state.goal = goal;
       // Anchor the goal + its open requirements in working memory: they survive every compaction of the context.
@@ -1167,10 +1341,56 @@ export class AgentRunner {
       /** Why the last Fresh-Eyes round refused GOAL_COMPLETE (null once a round passes): guards the round limit. */
       let lastAuditBlockingReason: string | null = null;
       let finalPhase: GoalPhase = 'max_cycles';
+      let finalReason = 'cicli esauriti';
+      /** Audit / Fresh-Eyes outcome for the final report. */
+      let verification: string | null = null;
+      // ---- Night shift: bounded recovery, progress watch, deadline, git checkpoints
+      const autoRecover = settings.goalAutoRecover !== false;
+      const budget = new RecoveryBudget(this.opts.goalBackoffMs ? { connectionBackoffMs: this.opts.goalBackoffMs } : {});
+      const watch = new GoalProgressWatch();
+      let wrapUpSent = false;
+      /** Night shift: the first GOAL_BLOCKED is challenged once instead of ending the night. */
+      let blockedChallenged = false;
+      const touchedAtStart = new Map(this.touched);
+      const checkpoint = await this.setupGoalCheckpoint(settings, worktreePath, goalText);
+      this.goalCheckpoint = checkpoint;
+      goal.checkpointBranch = checkpoint.enabled ? checkpoint.branch : null;
+      this.goalProgressAt = 0;
+      this.goalProgressDone = -1;
+      this.goalProgressWriter = () => this.writeGoalProgress({ goal, goalText, verification, checkpoint, touchedAtStart });
+      // Shown after the first turn, so the very first chat message stays the user's prompt (undoPrompt rewinds to it).
+      const startNotices: Array<[SystemMessage['level'], string]> = [];
+      if (checkpoint.enabled) {
+        startNotices.push(['info', `Checkpoint git attivi sul branch ${checkpoint.branch}: un commit per ogni voce completata (nessun push, nessun cambio di branch automatico).`]);
+      } else if (checkpoint.disabledReason && !/repository git|impostazioni|workspace aperto/.test(checkpoint.disabledReason)) {
+        startNotices.push(['warn', `Checkpoint git disattivati: ${checkpoint.disabledReason}.`]);
+      }
+      let hardStopTimer: ReturnType<typeof setTimeout> | null = null;
+      if (deadline != null) {
+        startNotices.push(['info', `Scadenza impostata: ${new Date(deadline).toLocaleString('it-IT')}. Chiusura ordinata negli ultimi ${settings.goalWrapUpMinutes ?? 30} minuti.`]);
+        hardStopTimer = setTimeout(() => {
+          this.goalDeadlineHit = true;
+          this.abortCtl?.abort();
+        }, Math.max(0, deadline + HARD_STOP_GRACE_MS - Date.now()));
+      }
+      this.emitState();
 
       try {
         for (let cycle = 1; !goal.maxCycles || cycle <= goal.maxCycles; cycle++) {
           goal.cycle = cycle;
+          if (hardStopDue(Date.now(), goal.deadline)) {
+            this.goalDeadlineHit = true;
+            finalPhase = 'stopped';
+            finalReason = 'scadenza superata (oltre la tolleranza di 20 minuti)';
+            break;
+          }
+          if (cycle > 1 && !wrapUpSent && wrapUpDue(Date.now(), goal.deadline, settings.goalWrapUpMinutes ?? 30)) {
+            wrapUpSent = true;
+            const minutesLeft = ((goal.deadline ?? Date.now()) - Date.now()) / 60_000;
+            this.addSystem('warn', `Scadenza vicina (${Math.max(0, Math.round(minutesLeft))} min): fase di chiusura, niente nuove funzionalità.`);
+            // A pending audit / audit fix already is the closing step: keep it.
+            if (!nextIsAudit && !nextIsAuditFix) prompt = buildGoalWrapUpPrompt(goalText, this.state.todos, minutesLeft);
+          }
           goal.phase = nextIsAudit ? 'audit' : 'working';
           this.emitState();
           if (cycle > 1) {
@@ -1181,18 +1401,83 @@ export class AgentRunner {
           const wasAuditFix = nextIsAuditFix;
           const out = await this.turn(prompt, { showUser: cycle === 1, displayText, cycle, audit: wasAudit || wasAuditFix, vaultPrompt });
           displayText = undefined;
+          for (const [level, text] of startNotices.splice(0)) this.addSystem(level, text);
           await this.autosave();
+          await this.flushGoalProgress(true);
 
           if (out.aborted) {
             finalPhase = 'stopped';
+            finalReason = this.goalDeadlineHit ? 'scadenza raggiunta (oltre la tolleranza di 20 minuti): goal interrotto' : 'fermato dall’utente';
             break;
           }
           if (out.failed) {
-            finalPhase = 'blocked';
-            break;
+            const failMsg = out.failureMessage ?? 'turno fallito';
+            if (!autoRecover) {
+              finalPhase = 'blocked';
+              finalReason = failMsg;
+              break;
+            }
+            if (wrapUpSent) {
+              finalPhase = 'stopped';
+              finalReason = `scadenza raggiunta durante la chiusura (ultimo errore: ${failMsg})`;
+              break;
+            }
+            const failClass = classifyTurnFailure({ kind: out.failureKind, message: failMsg });
+            if (!budget.canRecover(failClass)) {
+              finalPhase = 'blocked';
+              finalReason = `recuperi automatici esauriti (${budget.recoveries}): ${failMsg}`;
+              break;
+            }
+            budget.recordRecovery(failClass);
+            goal.recoveries = budget.recoveries;
+            nextIsAudit = false; // the interrupted audit / audit fix is redone through the normal COMPLETE path
+            nextIsAuditFix = false;
+            if (failClass === 'connection') {
+              this.addSystem('warn', `Recupero automatico ${budget.recoveries}: server Qwen4 non raggiungibile, attendo e riprovo (${failMsg}).`);
+              this.emitState();
+              const online = await this.waitForServer(budget.connectionBackoffMs, signal);
+              if (signal.aborted) {
+                finalPhase = 'stopped';
+                finalReason = this.goalDeadlineHit ? 'scadenza raggiunta durante l’attesa del server' : 'fermato dall’utente';
+                break;
+              }
+              if (!online) {
+                finalPhase = 'blocked';
+                finalReason = `server Qwen4 non tornato online dopo ${formatDuration(budget.connectionBackoffMs.reduce((a, b) => a + b, 0))} di tentativi`;
+                break;
+              }
+              this.addSystem('info', 'Server Qwen4 di nuovo online: riprendo il goal.');
+              prompt = `Il server LLM era temporaneamente offline ed è tornato disponibile: riprendi dal punto esatto in cui ti eri interrotto.\n${buildGoalContinuePrompt(goalText, this.state.todos)}`;
+            } else {
+              const what =
+                out.failureKind === 'json'
+                  ? 'argomenti JSON non validi nelle chiamate ai tool (usa JSON valido, contenuti brevi e modifiche chirurgiche con edit_file)'
+                  : failMsg;
+              this.addSystem('warn', `Recupero automatico ${budget.recoveries}: ${failMsg} Cambio strategia al prossimo ciclo.`);
+              prompt = buildGoalRecoveryPrompt(goalText, this.state.todos, what);
+            }
+            this.emitState();
+            continue;
+          }
+          // Progress signature of this working cycle (edited files/lines + done items + verifying commands).
+          let verdict: ReturnType<GoalProgressWatch['observe']> = 'ok';
+          if (!wasAudit && !wasAuditFix) {
+            verdict = watch.observe(this.goalProgress());
+            if (watch.cyclesWithoutChange === 0) budget.recordProgress();
           }
           if (out.text.includes(GOAL_BLOCKED)) {
+            const why = stripGoalMarkers(out.text).replace(/\s+/g, ' ').slice(0, 300) || 'nessuna spiegazione';
+            if (autoRecover && !blockedChallenged && !wrapUpSent) {
+              blockedChallenged = true;
+              nextIsAudit = false;
+              nextIsAuditFix = false;
+              this.addSystem('warn', 'Il modello ha dichiarato il goal bloccato: richiedo una verifica del blocco prima di fermare il lavoro.');
+              prompt = buildGoalBlockedChallengePrompt(goalText, this.state.todos, why);
+              this.emitState();
+              continue;
+            }
             finalPhase = 'blocked';
+            finalReason = `il modello ha dichiarato il goal bloccato: ${why}`;
             break;
           }
           if (out.text.includes(GOAL_COMPLETE)) {
@@ -1201,20 +1486,26 @@ export class AgentRunner {
               const gate = await this.freshEyesGate(goalText, auditorRounds + 1, signal, lastAuditBlockingReason);
               if (signal.aborted) {
                 finalPhase = 'stopped';
+                finalReason = this.goalDeadlineHit ? 'scadenza raggiunta durante la verifica finale' : 'fermato dall’utente';
                 break;
               }
               if (gate.outcome === 'accept') {
                 lastAuditBlockingReason = null;
                 finalPhase = 'done';
+                finalReason = 'obiettivo completato e verificato';
+                verification = `Auto-audit e Fresh-Eyes superati (round ${auditorRounds + 1}).`;
                 break;
               }
               if (gate.outcome === 'reject') {
                 // Round limit reached with real blockers left: the goal is NOT complete, never report it as done.
                 finalPhase = 'blocked';
+                finalReason = `Fresh-Eyes: round esauriti (${AUDITOR_MAX_ROUNDS}) con problemi ancora aperti`;
+                verification = `Fresh-Eyes NON superato dopo ${AUDITOR_MAX_ROUNDS} round: ${gate.reason}`.slice(0, 1500);
                 break;
               }
               auditorRounds++;
               lastAuditBlockingReason = gate.reason;
+              verification = `Fresh-Eyes round ${auditorRounds}: GOAL_COMPLETE rifiutato, correzioni in corso.`;
               nextIsAudit = false;
               nextIsAuditFix = true;
               prompt = gate.prompt;
@@ -1227,19 +1518,367 @@ export class AgentRunner {
           }
           nextIsAudit = false; // an audit that did not conclude with COMPLETE must be repeated later
           nextIsAuditFix = false;
+          if (wrapUpSent) {
+            finalPhase = 'stopped';
+            finalReason = 'scadenza raggiunta: chiusura ordinata eseguita, goal non completato';
+            break;
+          }
+          if (autoRecover && verdict === 'dead') {
+            finalPhase = 'blocked';
+            finalReason = `nessun progresso per ${GoalProgressWatch.DEAD_AFTER} cicli (nessuna modifica, voce completata o verifica riuscita)`;
+            break;
+          }
+          if (autoRecover && verdict === 'stalled') {
+            if (!budget.canRecover('other')) {
+              finalPhase = 'blocked';
+              finalReason = `recuperi automatici esauriti (${budget.recoveries}) senza progressi`;
+              break;
+            }
+            budget.recordRecovery('other');
+            goal.recoveries = budget.recoveries;
+            this.addSystem('warn', `Recupero automatico ${budget.recoveries}: nessun progresso negli ultimi ${watch.cyclesWithoutChange} cicli. Cambio strategia.`);
+            prompt = buildGoalRecoveryPrompt(
+              goalText,
+              this.state.todos,
+              `nessun progresso (file, checklist, verifiche) negli ultimi ${watch.cyclesWithoutChange} cicli: si gira a vuoto`,
+            );
+            continue;
+          }
           prompt = buildGoalContinuePrompt(goalText, this.state.todos);
         }
+      } catch (err) {
+        finalPhase = 'blocked';
+        finalReason = `errore interno: ${(err as Error).message}`;
+        throw err;
       } finally {
+        if (hardStopTimer) clearTimeout(hardStopTimer);
         goal.phase = signal.aborted && finalPhase === 'max_cycles' ? 'stopped' : finalPhase;
+        if (goal.phase === 'stopped' && finalReason === 'cicli esauriti') finalReason = 'fermato dall’utente';
+        await this.finishGoalCheckpoint(goal.phase);
+        goal.checkpointBranch = checkpoint.enabled ? checkpoint.branch : null;
+        this.goalCheckpoint = null;
+        this.goalProgressWriter = null;
         this.workingMemory.clearGoalContract();
         this.state.mode = 'code';
         this.state.activeCommand = null;
         this.goalNote = null;
         this.refreshContext();
         this.emitState();
+        await this.finishGoalReport({
+          goal,
+          goalText,
+          phase: goal.phase,
+          reason: finalReason,
+          verification,
+          checkpoint,
+          touchedAtStart,
+          signal,
+        });
       }
       if (finalPhase === 'done') this.createDecisionDraft(goalText);
     });
+  }
+
+  // ------------------------------------------------------------ night shift (/goal non presidiato)
+  /** Sums edited lines + files, done items and successful verifying commands: the per-cycle progress signature. */
+  private goalProgress(): GoalProgress {
+    let lines = 0;
+    for (const t of this.touched.values()) lines += t.added + t.deleted;
+    return {
+      edited: this.touched.size + lines,
+      done: this.state.todos.filter((t) => t.status === 'done').length,
+      verified: this.commandLog.length,
+    };
+  }
+
+  private async sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  /** One cheap probe of llama-server (`/health`, loopback only). */
+  private async probeServer(signal: AbortSignal): Promise<boolean> {
+    const base = this.opts.serverUrl().replace(/\/+$/, '');
+    if (!isLoopbackUrl(base)) return false;
+    try {
+      const res = await fetch(`${base}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(SERVER_PROBE_TIMEOUT_MS)]) });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Waits (abortable) through the backoff steps until the server answers; false when every step failed or the goal was stopped. */
+  private async waitForServer(steps: readonly number[], signal: AbortSignal): Promise<boolean> {
+    for (let i = 0; i < steps.length; i++) {
+      if (signal.aborted) return false;
+      this.addSystem('info', `Server non raggiungibile: nuovo tentativo tra ${Math.round(steps[i] / 1000)} s (${i + 1}/${steps.length}).`);
+      await this.sleepAbortable(steps[i], signal);
+      if (signal.aborted) return false;
+      let online = false;
+      try {
+        online = this.opts.ensureServerOnline ? await this.opts.ensureServerOnline(SERVER_ONLINE_TIMEOUT_MS) : await this.probeServer(signal);
+      } catch {
+        online = false;
+      }
+      if (online) return true;
+    }
+    return false;
+  }
+
+  private async gitDirty(root: string): Promise<boolean> {
+    const st = await this.opts.git.run(['status', '--porcelain'], root);
+    if (st.code !== 0) throw new Error(`git status ha restituito il codice ${st.code}`);
+    return st.stdout.trim().length > 0;
+  }
+
+  /** Creates the checkpoint branch (or reuses the goal worktree branch) when the workspace is a clean git repo. */
+  private async setupGoalCheckpoint(settings: Settings, worktreePath: string | null, goalText: string): Promise<GoalCheckpointState> {
+    const cp: GoalCheckpointState = {
+      enabled: false,
+      branch: null,
+      commits: [],
+      disabledReason: null,
+      startCommit: null,
+      committedDone: new Set(this.state.todos.filter((t) => t.status === 'done').map((t) => t.title)),
+    };
+    if (settings.goalCheckpointCommits === false) {
+      cp.disabledReason = 'disattivati nelle impostazioni';
+      return cp;
+    }
+    const root = this.opts.getRoot();
+    if (!root) {
+      cp.disabledReason = 'nessun workspace aperto';
+      return cp;
+    }
+    try {
+      if (!(await this.opts.git.toplevel(root))) {
+        cp.disabledReason = 'il workspace non è un repository git';
+        return cp;
+      }
+      const head = await this.opts.git.run(['rev-parse', 'HEAD'], root);
+      if (head.code !== 0) {
+        cp.disabledReason = 'il repository non ha ancora nessun commit';
+        return cp;
+      }
+      await ensureReportsExcluded(root).catch(() => undefined); // keep reports out of `git status` / `add -A`
+      if (await this.gitDirty(root)) {
+        cp.disabledReason = 'albero di lavoro non pulito all’avvio';
+        return cp;
+      }
+      cp.startCommit = head.stdout.trim();
+      if (worktreePath) {
+        const b = await this.opts.git.run(['symbolic-ref', '--short', '-q', 'HEAD'], root);
+        cp.branch = b.code === 0 ? b.stdout.trim() || null : null;
+      } else {
+        const d = new Date();
+        const p2 = (n: number) => String(n).padStart(2, '0');
+        const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
+        const slug = slugify(goalText).slice(0, 30).replace(/-$/, '') || 'task';
+        const name = `cuck/goal-${slug}-${stamp}`;
+        const res = await this.opts.git.run(['checkout', '-b', name], root, true);
+        if (res.code !== 0) {
+          cp.disabledReason = `creazione del branch ${name} non riuscita (${(res.stderr || res.stdout).trim().split(/\r?\n/).pop() ?? `codice ${res.code}`})`;
+          return cp;
+        }
+        cp.branch = name;
+      }
+      cp.enabled = true;
+    } catch (err) {
+      cp.disabledReason = `errore git: ${(err as Error).message}`;
+    }
+    return cp;
+  }
+
+  /** Commits the tree when it is dirty. Any git error disables the checkpoints of this goal (never fails the goal). */
+  private async checkpointCommit(message: string): Promise<void> {
+    const cp = this.goalCheckpoint;
+    const root = this.opts.getRoot();
+    if (!cp?.enabled || !root) return;
+    try {
+      if (!(await this.gitDirty(root))) return;
+      const res = await this.opts.git.commit(message.slice(0, 160), { all: true });
+      cp.commits.push(`${res.hash} ${res.summary}`);
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (/Nessuna modifica/.test(msg)) return;
+      cp.enabled = false;
+      cp.disabledReason = `errore git durante il checkpoint (${msg.split(/\r?\n/)[0]})`;
+      this.addSystem('warn', `Checkpoint git disattivati per questo goal: ${msg.split(/\r?\n/)[0]}`);
+    }
+  }
+
+  /** After a tool round: every checklist item that just became done gets its own checkpoint commit. */
+  private async checkpointDoneItems(): Promise<void> {
+    const cp = this.goalCheckpoint;
+    if (!cp?.enabled) return;
+    const fresh = this.state.todos.filter((t) => t.status === 'done' && !cp.committedDone.has(t.title));
+    if (fresh.length === 0) return;
+    for (const t of fresh) cp.committedDone.add(t.title);
+    await this.checkpointCommit(`goal: ✓ ${fresh.map((t) => t.title.replace(/\s+/g, ' ').trim()).join('; ')}`);
+  }
+
+  private async finishGoalCheckpoint(phase: GoalPhase): Promise<void> {
+    await this.checkpointCommit(`goal: fine (${phase})`);
+  }
+
+  /** One short non-thinking call for the "RIEPILOGO DEL MODELLO" section; null on any error (server down, stopped, ...). */
+  private async goalModelSummary(goalText: string, signal: AbortSignal): Promise<string | null> {
+    if (signal.aborted) return null;
+    try {
+      const todos = this.state.todos.map((t) => `- [${t.status}] ${t.title}`).join('\n') || '(nessuna checklist)';
+      const result = await streamChat({
+        baseUrl: this.opts.serverUrl(),
+        model: this.opts.getModelAlias?.() ?? null,
+        messages: [
+          {
+            role: 'system',
+            content: 'Sei il cronista di un agente di coding autonomo. Scrivi in italiano, conciso e concreto, senza inventare nulla che non sia nei dati.',
+          },
+          {
+            role: 'user',
+            content: `Obiettivo: ${goalText.slice(0, 600)}\nChecklist finale:\n${todos}\nFile modificati: ${[...this.touched.keys()].slice(-15).join(', ') || 'nessuno'}\n\nScrivi 5-8 punti elenco brevi su cosa è stato fatto e cosa resta da fare.`,
+          },
+        ],
+        thinking: false,
+        nCtx: this.opts.getNCtx(),
+        promptTokens: 0,
+        maxTokens: 600,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+      });
+      const text = splitThink(result.content).text.trim();
+      return text || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Files changed since the goal started (line counts relative to the start). */
+  private goalTouched(touchedAtStart: ReadonlyMap<string, { added: number; deleted: number }>): Array<{ file: string; added: number; deleted: number }> {
+    return [...this.touched.entries()]
+      .map(([file, s]) => {
+        const prev = touchedAtStart.get(file) ?? { added: 0, deleted: 0 };
+        return { file, added: s.added - prev.added, deleted: s.deleted - prev.deleted };
+      })
+      .filter((f) => f.added > 0 || f.deleted > 0 || !touchedAtStart.has(f.file));
+  }
+
+  private reportUnresolved(): string[] {
+    return this.tracker.unresolved().map((f) => `${stripLeadingCd(f.command).slice(0, 120)} → ${f.signature.text.replace(/\s+/g, ' ').slice(0, 200)}`);
+  }
+
+  /**
+   * Live report cadence: after every cycle (force) and, inside a cycle (one cycle can last an hour), after a tool round when
+   * a checklist item got done or at most every GOAL_PROGRESS_INTERVAL_MS. No-op outside /goal.
+   */
+  private async flushGoalProgress(force: boolean): Promise<void> {
+    const write = this.goalProgressWriter;
+    if (!write) return;
+    const done = this.state.todos.filter((t) => t.status === 'done').length;
+    const now = Date.now();
+    if (!force && done === this.goalProgressDone && now - this.goalProgressAt < GOAL_PROGRESS_INTERVAL_MS) return;
+    this.goalProgressAt = now;
+    this.goalProgressDone = done;
+    await write();
+  }
+
+  /**
+   * Crash-safe live report rewritten after every cycle (0 GPU, no git, no LLM): if the PC loses power or freezes at night,
+   * the morning still finds the checklist, files, commands and checkpoints reached. Best effort: never stops the goal.
+   */
+  private async writeGoalProgress(o: {
+    goal: NonNullable<AgentState['goal']>;
+    goalText: string;
+    verification: string | null;
+    checkpoint: GoalCheckpointState;
+    touchedAtStart: ReadonlyMap<string, { added: number; deleted: number }>;
+  }): Promise<void> {
+    const root = this.opts.getRoot();
+    if (!root) return;
+    try {
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const markdown = buildGoalReport({
+        goal: o.goalText,
+        phase: o.goal.phase === 'audit' ? 'audit' : 'working',
+        reason: `ancora al lavoro all’ultimo aggiornamento (${hhmm}). Se leggi questo file e cuckCoDe non sta più lavorando, il goal si è interrotto prima della chiusura (PC spento, blocco o app chiusa): checkpoint git e stato qui sotto restano validi, rilancia /goal per proseguire.`,
+        startedAt: o.goal.startedAt,
+        endedAt: now.getTime(),
+        cycles: o.goal.cycle,
+        recoveries: o.goal.recoveries ?? 0,
+        deadline: o.goal.deadline ?? null,
+        todos: this.state.todos,
+        diffStat: null,
+        touched: this.goalTouched(o.touchedAtStart),
+        commands: this.commandLog,
+        verification: o.verification,
+        unresolved: this.reportUnresolved(),
+        checkpoint: { branch: o.checkpoint.branch, commits: o.checkpoint.commits, disabledReason: o.checkpoint.disabledReason },
+        modelSummary: null,
+      });
+      await writeGoalProgressReport(root, markdown, o.goal.startedAt);
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** Always writes the final report; a failure here is reported as a warning, never thrown. */
+  private async finishGoalReport(o: {
+    goal: NonNullable<AgentState['goal']>;
+    goalText: string;
+    phase: GoalPhase;
+    reason: string;
+    verification: string | null;
+    checkpoint: GoalCheckpointState;
+    touchedAtStart: ReadonlyMap<string, { added: number; deleted: number }>;
+    signal: AbortSignal;
+  }): Promise<void> {
+    try {
+      const root = this.opts.getRoot();
+      if (!root) return;
+      const touched = this.goalTouched(o.touchedAtStart);
+      let diffStat: string | null = null;
+      if (o.checkpoint.startCommit) {
+        const res = await this.opts.git.run(['diff', '--stat', o.checkpoint.startCommit], root).catch(() => null);
+        diffStat = res && res.code === 0 ? res.stdout.trim() || null : null;
+      }
+      const summary = o.signal.aborted ? null : await this.goalModelSummary(o.goalText, o.signal);
+      const now = new Date();
+      const markdown = buildGoalReport({
+        goal: o.goalText,
+        phase: o.phase,
+        reason: o.reason,
+        startedAt: o.goal.startedAt,
+        endedAt: now.getTime(),
+        cycles: o.goal.cycle,
+        recoveries: o.goal.recoveries ?? 0,
+        deadline: o.goal.deadline ?? null,
+        todos: this.state.todos,
+        diffStat,
+        touched,
+        commands: this.commandLog,
+        verification: o.verification,
+        unresolved: this.reportUnresolved(),
+        checkpoint: { branch: o.checkpoint.branch, commits: o.checkpoint.commits, disabledReason: o.checkpoint.disabledReason },
+        modelSummary: summary,
+      });
+      const rel = await writeGoalReport(root, markdown, now);
+      await removeGoalProgressReport(root, o.goal.startedAt).catch(() => undefined);
+      o.goal.reportPath = rel;
+      this.emitState();
+      this.addSystem('info', `Report salvato in ${rel}`);
+      this.addSystem('info', markdown);
+    } catch (err) {
+      this.addSystem('warn', `Report finale non salvato: ${(err as Error).message}`);
+    }
   }
 
   // ------------------------------------------------------------ vault brain helpers
@@ -1422,6 +2061,7 @@ export class AgentRunner {
       this.addUi({ id: uiId, kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
     }
     this.branch = await this.opts.git.branchLabel().catch(() => ({ branch: null, isWorktree: false }));
+    this.projectMemory = loadProjectMemory(this.opts.getRoot()); // cheap stat + bounded read; the base prompt is rebuilt only if the signature changed
     if (o.showUser) {
       const rules = extractExplicitUserRules(userText);
       for (const r of rules) {
@@ -1447,6 +2087,8 @@ export class AgentRunner {
       this.opts.memory?.buildTurnRecall(o.vaultPrompt ?? userText, this.projectKey(), this.chat.id, [...this.touched.keys()]) ?? '';
     // Snapshot working memory & resume directive once at turn start so the request prefix stays byte-identical across tool rounds (KV cache reuse).
     this.turnWorkingMemoryText = this.workingMemory.renderPromptBlock();
+    this.turnTodosText = null; // checklist snapshot is taken by the first request of this turn
+
     this.turnResumeText =
       o.showUser && hadPriorWork && isContinueMessage(userText)
         ? buildResumeContext({
@@ -1520,7 +2162,7 @@ export class AgentRunner {
         if (gen.truncated) {
           stalledChunks = gen.loopChannel || !gen.text || gen.text === lastChunk ? stalledChunks + 1 : 0;
           if (stalledChunks >= 3) {
-            throw new Error(
+            throw new TurnLoopError(
               gen.loopReason === 'reasoning-cap'
                 ? 'Il modello ha superato ripetutamente il limite di ragionamento senza produrre nuovi contenuti.'
                 : gen.loopChannel
@@ -1642,16 +2284,19 @@ export class AgentRunner {
             lastCommandFailed = true;
           }
         }
+        if (this.goalCheckpoint?.enabled) await this.checkpointDoneItems();
+        await this.flushGoalProgress(false);
         step.afterFailure = roundFailed;
         step.afterCodeRead = roundReadCode && !roundEdited;
         badJsonStreak = anyInvalid ? badJsonStreak + 1 : 0;
         if (badJsonStreak > MAX_JSON_RETRIES) {
-          this.addSystem('error', 'Il modello ha prodotto più volte argomenti JSON non validi: turno interrotto.');
-          return { text: finalText, aborted: false, failed: true };
+          const jsonMsg = 'Il modello ha prodotto più volte argomenti JSON non validi: turno interrotto.';
+          this.addSystem('error', jsonMsg);
+          return { text: finalText, aborted: false, failed: true, failureKind: 'json', failureMessage: jsonMsg };
         }
         duplicateReadStreak = gen.calls.length > 0 && roundDuplicateReads === gen.calls.length ? duplicateReadStreak + 1 : 0;
         if (duplicateReadStreak >= 3) {
-          throw new Error('Il modello ha ripetuto le stesse chiamate in lettura senza fare progressi: turno interrotto.');
+          throw new TurnLoopError('Il modello ha ripetuto le stesse chiamate in lettura senza fare progressi: turno interrotto.');
         }
         // Only hard-stop pure non-shell tool loops (e.g. reading the same missing file 3x in a row).
         // Never kill turns or overnight /goal runs over run_command timeouts or debugging errors: steer in-band instead.
@@ -1659,13 +2304,16 @@ export class AgentRunner {
         const signature = !hasShellCall && failures.length === gen.calls.length ? JSON.stringify(failures) : '';
         identicalFailures = signature && signature === lastFailure ? identicalFailures + 1 : signature ? 1 : 0;
         lastFailure = signature;
-        if (signature && identicalFailures >= 3) throw new Error('Gli stessi tool hanno restituito lo stesso errore per tre tentativi consecutivi.');
+        if (signature && identicalFailures >= 3) throw new TurnLoopError('Gli stessi tool hanno restituito lo stesso errore per tre tentativi consecutivi.');
       }
     } catch (err) {
       if (isAbort(err, signal)) return { text: finalText, aborted: true, failed: false };
-      this.addSystem('error', (err as Error).message);
-      if (err instanceof LlmConnectionError) this.notice('error', (err as Error).message);
-      return { text: finalText, aborted: false, failed: true };
+      const message = (err as Error).message;
+      this.addSystem('error', message);
+      if (err instanceof LlmConnectionError) this.notice('error', message);
+      // Other exceptions (HTTP 5xx, "fetch failed", ...) carry no kind: the goal loop classifies them from the message.
+      const failureKind: TurnFailureKind | undefined = err instanceof LlmConnectionError ? 'connection' : err instanceof TurnLoopError ? 'loop' : undefined;
+      return { text: finalText, aborted: false, failed: true, ...(failureKind ? { failureKind } : {}), failureMessage: message };
     }
   }
 
@@ -1679,6 +2327,7 @@ export class AgentRunner {
       lastPlan: this.state.lastPlan,
       vault: { active: this.vaultActive(), context: vaultContext },
       memory: this.opts.memory?.buildPromptBlock(this.projectKey(), this.chat.id) ?? null,
+      projectMemory: this.projectMemory ? renderProjectMemoryBlock(this.projectMemory.file, this.projectMemory.text) : null,
       goalNoteTodos: this.goalNote?.todos,
     });
   }
@@ -1699,6 +2348,7 @@ export class AgentRunner {
       this.state.lastPlan ?? '',
       this.goalNote?.todos?.join('|') ?? '',
       this.vaultActive() ? '1' : '0',
+      this.projectMemory?.signature ?? '',
     ].join('\0');
     const todosSig = this.todosSignature();
     if (this.baseSystemPrompt === null || key !== this.baseSystemKey) {
@@ -1721,9 +2371,18 @@ export class AgentRunner {
     if (this.turnResumeText) {
       extras.push(this.turnResumeText);
     }
-    if (todosSig && todosSig !== this.baseTodosSig) {
+    if (this.turnTodosText === null) {
       const st = todoStats(this.state.todos);
-      extras.push([`Checklist corrente (${st.done}/${st.total}):`, ...this.state.todos.map((t) => `- [${t.status}] ${t.title}`)].join('\n'));
+      this.turnTodosText =
+        todosSig && todosSig !== this.baseTodosSig
+          ? [
+              `Checklist a inizio turno (${st.done}/${st.total}; gli esiti di update_todo successivi sono più recenti):`,
+              ...this.state.todos.map((t) => `- [${t.status}] ${t.title}`),
+            ].join('\n')
+          : '';
+    }
+    if (this.turnTodosText) {
+      extras.push(this.turnTodosText);
     }
     if (extras.length > 0) {
       for (let i = msgs.length - 1; i >= 1; i--) {
@@ -1803,6 +2462,7 @@ export class AgentRunner {
         promptTokens: Math.round(rawEstimate * this.calibration),
         maxTokens,
         reasoningBudget,
+        reasoningEffort: this.opts.getSettings().reasoningEffort,
         signal,
         onDelta: (d) => {
           const m = ensureUi();
@@ -1868,8 +2528,11 @@ export class AgentRunner {
     if (calls.length > 0) {
       assistant.tool_calls = calls.map(toWireToolCall);
       // Interleaved thinking: the hypothesis behind these calls stays visible to the model for the rest of THIS turn
-      // (stripped by sanitizeHistoryForNextUser when the next user turn starts).
-      if (reasoning) assistant.reasoning_content = reasoning;
+      // (stripped by sanitizeHistoryForNextUser when the next user turn starts). Capped HERE, once: a /goal cycle is
+      // one long turn and Qwen4 at effort high thinks up to ~12k tokens per step, so full reasoning filled the 32k
+      // window and caused a compaction every minute (measured: 60 compactions, 142 re-reads in 90 min). Capping at
+      // append time edits only the message just generated, which keeps the KV-cache prefix reusable.
+      if (reasoning) assistant.reasoning_content = truncateMiddle(reasoning, KEPT_REASONING_MAX_CHARS);
     }
     this.messages.push(assistant);
     this.refreshContext();
@@ -2432,7 +3095,7 @@ export class AgentRunner {
     return this.state.mode === 'goal' ? Math.min(base, GOAL_COMPACT_THRESHOLD_CAP) : base;
   }
 
-  private async compact(force: boolean, signal: AbortSignal): Promise<boolean> {
+  private async compact(force: boolean, signal: AbortSignal, focus?: string): Promise<boolean> {
     const max = this.nCtx();
     const threshold = this.compactThreshold();
     if (!force && this.usedTokens() / max < threshold) return false;
@@ -2449,7 +3112,10 @@ export class AgentRunner {
     };
     if (!lossless) {
       stage1();
-      if (!force && this.usedTokens() / max < threshold) {
+      // Hysteresis: stage 1 alone ends the compaction only if it freed real room. Trimming "just below the threshold"
+      // re-triggered on almost every tool round, and each trim edits the middle of the history, so llama-server
+      // re-processed ~20k prompt tokens per round (measured on Qwen4: ~25% of a /goal wall time).
+      if (!force && this.usedTokens() / max < Math.max(COMPACT_LOW_WATER_MIN, threshold - COMPACT_HYSTERESIS)) {
         this.announceCompaction(`Contesto compattato (${notes.join(', ')}).`, 'info');
         return true;
       }
@@ -2488,25 +3154,50 @@ export class AgentRunner {
           archivedPath = null; // vault write failed: fall back to the LLM summary below
         }
       }
-      if (!archivedPath) summary = await this.summarize(split.head, signal);
+      // During an active /goal the state is rebuilt by the program (see buildGoalCompactionSummary): no LLM call.
+      const goalState = !archivedPath && !focus && this.goalPinBlock() !== '';
+      if (!archivedPath) summary = goalState ? buildGoalCompactionSummary(split.head, this.state.todos) : await this.summarize(split.head, signal, focus);
       if (!summary) throw new Error('riassunto vuoto');
       const wmNotes = this.workingMemory.renderCompactionNotes();
-      const fullSummary = wmNotes ? `${summary.trim()}\n\n[Stato operativo di sessione preservato]\n${wmNotes}` : summary;
+      const pin = this.goalPinBlock();
+      const withNotes = wmNotes ? `${summary.trim()}\n\n[Stato operativo di sessione preservato]\n${wmNotes}` : summary;
+      const fullSummary = pin && !withNotes.includes(GOAL_PIN_HEADER) ? `${pin}\n\n${withNotes}` : withNotes;
       this.messages = [buildSummaryMessage(fullSummary), ...split.tail];
       notes.push(archivedPath ? `${split.head.length} messaggi archiviati in ${archivedPath}` : `${split.head.length} messaggi riassunti`);
       this.dropIfOverflowing(max, notes);
+      this.ensureGoalPin();
       this.announceCompaction(`Contesto compattato (${notes.join(', ')}).`, 'info');
     } catch (err) {
       if (isAbort(err, signal)) throw err;
       const target = Math.max(0.2, threshold - 0.1) * max - this.systemTokens();
       const before = this.messages.length;
       this.messages = dropOldestUntil(this.messages, Math.max(256, target), this.calibration);
+      this.ensureGoalPin();
       this.announceCompaction(
         `Riassunto non riuscito (${(err as Error).message}): eliminati ${before - this.messages.length} messaggi più vecchi.`,
         'warn',
       );
     }
     return true;
+  }
+
+  /**
+   * The /goal specification, verbatim. A summary used to keep only ~450 chars of it (and the summary request clips
+   * each message to 2000 chars): with a 7k-char spec Qwen4 lost the requirements after the first compaction, hunted
+   * for them in memory and outside the workspace, and implemented from guesses (12/38 hidden tests).
+   */
+  private goalPinBlock(): string {
+    const g = this.state.goal;
+    if (!g || (g.phase !== 'working' && g.phase !== 'audit')) return '';
+    return `${GOAL_PIN_HEADER}\n${truncateMiddle(g.text, GOAL_PIN_MAX_CHARS)}`;
+  }
+
+  /** After any lossy drop, the history must still open with the pinned goal specification. */
+  private ensureGoalPin(): void {
+    const pin = this.goalPinBlock();
+    const head = this.state.goal?.text.slice(0, 200) ?? '';
+    if (!pin || this.messages.some((m) => m.role === 'user' && (m.content.includes(GOAL_PIN_HEADER) || (head && m.content.includes(head))))) return;
+    this.messages = [buildSummaryMessage(pin), ...this.messages];
   }
 
   /** Last resort: when even the compacted history nearly fills the window, drop the oldest groups. */
@@ -2517,11 +3208,11 @@ export class AgentRunner {
     if (this.messages.length < before) notes.push(`eliminati ${before - this.messages.length} messaggi più vecchi`);
   }
 
-  private async summarize(head: ChatMessage[], signal: AbortSignal): Promise<string> {
+  private async summarize(head: ChatMessage[], signal: AbortSignal, focus?: string): Promise<string> {
     const result = await streamChat({
       baseUrl: this.opts.serverUrl(),
       model: this.opts.getModelAlias?.() ?? null,
-      messages: buildSummaryRequest(head, this.nCtx(), this.calibration),
+      messages: buildSummaryRequest(head, this.nCtx(), this.calibration, focus),
       thinking: false,
       nCtx: this.opts.getNCtx(),
       promptTokens: 0,

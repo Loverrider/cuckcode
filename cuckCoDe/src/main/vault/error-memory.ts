@@ -151,9 +151,37 @@ export function formatErrorMatch(m: ErrorMatch): string {
   return text.length > MAX_MATCH_CHARS ? `${text.slice(0, MAX_MATCH_CHARS - 1)}…` : text;
 }
 
-/** Normalized "form" of a command for failed -> fixed matching (case/whitespace insensitive). */
+const LEADING_CD_RE = /^\s*(?:cd(?:\s+\/d)?|Set-Location|Push-Location|sl|pushd)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:;|&&)\s*/i;
+const OUTPUT_TAIL_RE =
+  /\s*\|\s*(?:Select-Object|select|Select-String|sls|Out-String|Out-Host|Out-File|Out-Null|Tee-Object|Format-Table|Format-List|head|tail|findstr|more)\b(?:"[^"]*"|'[^']*'|[^|"'])*$/i;
+const REDIRECT_TAIL_RE = /\s*(?:\d?>>?|\*>)\s*(?:&1|"[^"]*"|'[^']*'|[^\s;&|]+)\s*$/;
+const EXIT_TAIL_RE = /\s*;\s*(?:echo\s+|exit\s+)?\$LASTEXITCODE\s*$/i;
+
+/**
+ * Removes a leading change of directory (`cd <dir>;`, `Set-Location "<dir>";`, `cd /d <dir> &&`): Qwen4 prefixes
+ * almost every command with `cd <absolute workspace>;`.
+ */
+export function stripLeadingCd(command: string): string {
+  let out = command;
+  for (let i = 0; i < 3 && LEADING_CD_RE.test(out); i++) out = out.replace(LEADING_CD_RE, '');
+  return out.trim() || command.trim();
+}
+
+/**
+ * Normalized "form" of a command for failed -> fixed matching: case/whitespace insensitive, without a leading
+ * `cd <dir>;` and without trailing output-only filters/redirections (`2>&1 | Select-Object -Last 40`, `> out.txt`,
+ * `; $LASTEXITCODE`). Qwen4 re-ran `npm test` with a different filter each time, so a later green `npm test` never
+ * cleared the earlier failures and the morning report listed fixed errors as unresolved.
+ */
 export function normalizeCommandForm(cmd: string): string {
-  return cmd.replace(/\s+/g, ' ').trim().toLowerCase();
+  const flat = cmd.replace(/\s+/g, ' ').trim();
+  let c = stripLeadingCd(flat);
+  for (let i = 0; i < 6; i++) {
+    const next = c.replace(EXIT_TAIL_RE, '').replace(OUTPUT_TAIL_RE, '').replace(REDIRECT_TAIL_RE, '').trim();
+    if (next === c) break;
+    c = next;
+  }
+  return (c || flat).toLowerCase();
 }
 
 export interface FailureRecord {

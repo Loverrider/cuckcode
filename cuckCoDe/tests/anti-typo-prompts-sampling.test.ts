@@ -12,7 +12,7 @@ import {
   GOAL_COMPLETE,
   VERIFICATION_GATE_MARKER,
 } from '../src/main/agent/prompts';
-import { DEEP_REASONING_BUDGET, DEFAULT_REASONING_BUDGET_MESSAGE } from '../src/main/agent/sampling';
+import { clampReasoningBudget, DEEP_REASONING_BUDGET, DEFAULT_REASONING_BUDGET_MESSAGE } from '../src/main/agent/sampling';
 import { createHarness, startMockLlama, type Harness, type MockLlama } from './helpers/harness';
 import { startScriptedMock, type ScriptedMock } from './helpers/scripted-mock';
 
@@ -128,6 +128,18 @@ describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)',
     expect(audit.indexOf(GOAL_COMPLETE)).toBe(audit.lastIndexOf(GOAL_COMPLETE));
   });
 
+  it('/goal self-audit asks for one combined-input test of every invariant the goal states, run for real', () => {
+    // Regression (bench "ini", build v10, 11/12): the spec said "parse(stringify(x)) deepEqual x"; the model's own tests only
+    // covered simple shapes, so a section's plain keys written after its sub-sections (wrong nesting) passed the audit.
+    const audit = buildGoalAuditPrompt('obiettivo X');
+    expect(audit).toContain('3. Casi combinati');
+    expect(audit).toMatch(/regola che deve valere SEMPRE/);
+    expect(audit).toMatch(/UN input che li combina TUTTI insieme/);
+    expect(audit).toMatch(/ed eseguilo davvero/);
+    const order = ['1. Verifica 1-a-1', '2. Verifica il wiring', '3. Casi combinati', '4. Self-review', '5. Se trovi', '6. Solo se TUTTO'].map((p) => audit.indexOf(p));
+    expect(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1]))).toBe(true);
+  });
+
   it('the verification gate tests the real effect and looks for mockups / no-op bodies, not only `// ...`', () => {
     const gate = buildVerificationGatePrompt(['src/core/service.c'], false);
     expect(gate).toMatch(/eserciti l’effetto reale della logica modificata \(non solo compilazione o UI fittizia\)/);
@@ -152,26 +164,27 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     resetReasoningSupport();
   });
 
-  it('mechanical (non-thinking) steps use temp 0.3 + min_p; thinking steps add the deep soft budget; no logit penalty on any request', async () => {
+  it('mechanical (non-thinking) steps use temp 0.7 (official non-thinking preset); thinking steps add the deep soft budget; no logit penalty on any request', async () => {
     const h = createHarness(mock);
     harnesses.push(h);
     h.runner.setThink('auto');
     await h.runner.submit('[[cmd-fail-then-fix]] sistema la build');
     const [first, afterError] = mock.requests as WireSamplingReq[];
     expect(first.chat_template_kwargs?.enable_thinking).toBe(false);
-    expect(first).toMatchObject({ temperature: 0.3, top_p: 0.85, top_k: 20, min_p: 0.05 });
+    expect(first).toMatchObject({ temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0 });
     expect(first.reasoning_budget_tokens).toBeUndefined();
     expect(first.reasoning_budget_message).toBeUndefined();
 
     expect(afterError.chat_template_kwargs?.enable_thinking).toBe(true);
     expect(afterError).toMatchObject({
-      temperature: 0.6,
+      temperature: 1.0,
       top_p: 0.95,
       top_k: 20,
-      reasoning_budget_tokens: DEEP_REASONING_BUDGET, // after a failure: deep step
       reasoning_budget_message: DEFAULT_REASONING_BUDGET_MESSAGE,
     });
-    expect(afterError.min_p).toBeUndefined();
+    // after a failure: deep step (clamped to leave answer headroom in the mock's 16k context)
+    expect(afterError.reasoning_budget_tokens).toBe(clampReasoningBudget(afterError.max_tokens as number, DEEP_REASONING_BUDGET));
+    expect(afterError.min_p).toBe(0);
     for (const r of mock.requests) expect(bannedKeys(r)).toEqual([]);
   });
 
@@ -194,7 +207,7 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     expect(retry.reasoning_budget_tokens).toBeUndefined();
     expect(retry.thinking_budget_tokens).toBeUndefined();
     expect(retry.reasoning_budget_message).toBeUndefined();
-    expect(retry.temperature).toBe(0.6); // the rest of the preset is kept intact
+    expect(retry.temperature).toBe(1.0); // the rest of the preset is kept intact
 
     const r2 = await streamChat({ baseUrl: m.url, messages: msgs, thinking: true, nCtx: 65536, promptTokens: 200 });
     expect(r2.content).toBe('ok');
@@ -217,6 +230,6 @@ describe('anti-typo & DRY sampling on the wire (mock llama on port 0)', () => {
     expect((m.requests[0] as WireSamplingReq).reasoning_budget_tokens).toBe(DEEP_REASONING_BUDGET);
     expect((m.requests[0] as WireSamplingReq).thinking_budget_tokens).toBe(DEEP_REASONING_BUDGET);
     expect((m.requests[1] as WireSamplingReq).reasoning_budget_tokens).toBeUndefined();
-    expect((m.requests[1] as WireSamplingReq).temperature).toBe(0.3);
+    expect((m.requests[1] as WireSamplingReq).temperature).toBe(0.7);
   });
 });

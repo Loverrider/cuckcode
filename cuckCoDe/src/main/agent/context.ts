@@ -49,9 +49,38 @@ export interface TrimResult {
   changed: number;
 }
 
+/** Longest string argument kept verbatim in an old tool call (write_file content, edit_file old/new strings). */
+const OLD_CALL_ARG_MAX = 400;
+
 /**
- * Stage 1: shrink tool outputs older than the last `keepRounds` tool rounds to `maxChars` and drop the
- * interleaved reasoning of those older rounds (the recent rounds keep it: the model is still reasoning on them).
+ * Old write_file / edit_file calls carry whole files in their arguments, a pure duplicate of what is on disk (a 9-module
+ * goal kept ~30k chars of them in a 32k window). Long string fields become a short placeholder; the JSON stays valid.
+ */
+function shrinkCallArguments(args: string): string {
+  if (args.length <= OLD_CALL_ARG_MAX) return args;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(args);
+  } catch {
+    return args;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return args;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.length > OLD_CALL_ARG_MAX) {
+      out[k] = `[… ${v.length} caratteri omessi: già applicati su disco, rileggi il file con read_file se servono …]`;
+      changed = true;
+    } else {
+      out[k] = v;
+    }
+  }
+  return changed ? JSON.stringify(out) : args;
+}
+
+/**
+ * Stage 1: shrink tool outputs older than the last `keepRounds` tool rounds to `maxChars`, shrink the long string
+ * arguments of those older calls and drop their interleaved reasoning (the recent rounds keep everything).
  */
 export function trimOldToolOutputs(messages: readonly ChatMessage[], keepRounds = 2, maxChars = 600): TrimResult {
   const roundStarts: number[] = [];
@@ -62,10 +91,21 @@ export function trimOldToolOutputs(messages: readonly ChatMessage[], keepRounds 
   const cutoff = roundStarts[roundStarts.length - keepRounds];
   let changed = 0;
   const out = messages.map((m, i) => {
-    if (i < cutoff && m.role === 'assistant' && m.reasoning_content !== undefined) {
-      changed++;
-      const { reasoning_content: _drop, ...rest } = m;
-      return rest;
+    if (i < cutoff && m.role === 'assistant' && (m.reasoning_content !== undefined || m.tool_calls?.length)) {
+      let next: ChatMessage = m;
+      if (m.reasoning_content !== undefined) {
+        const { reasoning_content: _drop, ...rest } = m;
+        next = rest;
+      }
+      if (m.tool_calls?.length) {
+        const calls = m.tool_calls.map((c) => {
+          const a = shrinkCallArguments(c.function.arguments);
+          return a === c.function.arguments ? c : { ...c, function: { ...c.function, arguments: a } };
+        });
+        if (calls.some((c, j) => c !== m.tool_calls?.[j])) next = { ...next, tool_calls: calls };
+      }
+      if (next !== m) changed++;
+      return next;
     }
     if (i >= cutoff || m.role !== 'tool') return m;
     if (m.content.length <= maxChars || OMITTED_MARKER_RE.test(m.content)) return m;
@@ -106,8 +146,57 @@ export function buildSummaryMessage(summary: string): ChatMessage {
   return { role: 'user', content: `${SUMMARY_HEADER}\n${summary.trim()}` };
 }
 
+const LAST_COMMAND_LINE = 'Ultimo comando eseguito:';
+
+/**
+ * /goal compaction state rebuilt by the program, without an LLM call. On a 32k window Qwen4 compacted ~every 2
+ * tool rounds (37 LLM summaries in a 90-min /goal): each one re-processed the head as a separate conversation on
+ * the single llama-server slot and generated up to 700 tokens (~35 s). The summary input was already clipped tool
+ * outputs, so it mostly restated what the checklist, the goal pin and the working memory hold verbatim.
+ */
+export function buildGoalCompactionSummary(head: readonly ChatMessage[], todos: readonly { title: string; status: string }[]): string {
+  const reads: string[] = [];
+  let lastCmd: { command: string; id: string } | null = null;
+  let lastNote = '';
+  let carriedCmd = '';
+  for (const m of head) {
+    if (m.role === 'user' && m.content.startsWith(SUMMARY_HEADER)) {
+      carriedCmd = m.content.split('\n').find((l) => l.startsWith(LAST_COMMAND_LINE)) ?? carriedCmd;
+      continue;
+    }
+    if (m.role !== 'assistant') continue;
+    if (m.content.trim()) lastNote = m.content.trim();
+    for (const c of m.tool_calls ?? []) {
+      let a: Record<string, unknown> = {};
+      try {
+        a = JSON.parse(c.function.arguments) as Record<string, unknown>;
+      } catch {
+        a = {};
+      }
+      if (c.function.name === 'read_file' && typeof a.path === 'string' && !reads.includes(a.path)) reads.push(a.path);
+      if (c.function.name === 'run_command' && typeof a.command === 'string') lastCmd = { command: a.command, id: c.id };
+    }
+  }
+  const done = todos.filter((t) => t.status === 'done').length;
+  const lines = ['Compattazione /goal: stato ricostruito dal programma (nessun riassunto del modello).'];
+  if (todos.length) lines.push(`Checklist (${done}/${todos.length} completati):`, ...todos.map((t) => `- [${t.status}] ${t.title}`));
+  if (reads.length) {
+    lines.push(
+      `File letti prima della compattazione: ${reads.slice(-12).join(', ')}. Il loro contenuto non è più nel contesto: se ti serve, rileggi solo le righe necessarie (read_file con start_line/end_line).`,
+    );
+  }
+  if (lastCmd) {
+    const out = head.find((m) => m.role === 'tool' && m.tool_call_id === lastCmd?.id)?.content ?? '';
+    lines.push(`${LAST_COMMAND_LINE} \`${truncateMiddle(lastCmd.command, 200)}\` → ${truncateMiddle(out.replace(/\s+\n/g, '\n'), 700) || '(nessun output)'}`);
+  } else if (carriedCmd) {
+    lines.push(carriedCmd);
+  }
+  if (lastNote) lines.push(`Ultima tua nota: ${truncateMiddle(lastNote, 600)}`);
+  return lines.join('\n');
+}
+
 /** Messages for the summarization request: head clipped so the request itself fits the context window. */
-export function buildSummaryRequest(head: readonly ChatMessage[], nCtx: number, calibration = 1): ChatMessage[] {
+export function buildSummaryRequest(head: readonly ChatMessage[], nCtx: number, calibration = 1, focus?: string | null): ChatMessage[] {
   const perMessageCap = 2000;
   let body: ChatMessage[] = head.map((m) => ({
     role: m.role === 'tool' ? 'user' : m.role === 'system' ? 'user' : m.role,
@@ -123,10 +212,11 @@ export function buildSummaryRequest(head: readonly ChatMessage[], nCtx: number, 
   }));
   const budget = Math.max(512, Math.floor(nCtx * 0.6));
   while (body.length > 1 && estimateTokens(body, calibration) > budget) body = body.slice(1);
+  const topic = (focus ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
   return [
     { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
     ...body,
-    { role: 'user', content: SUMMARY_REQUEST_TEXT },
+    { role: 'user', content: topic ? `${SUMMARY_REQUEST_TEXT}\nConcentrati soprattutto su: ${topic}` : SUMMARY_REQUEST_TEXT },
   ];
 }
 

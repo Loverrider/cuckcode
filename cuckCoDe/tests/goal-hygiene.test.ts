@@ -63,6 +63,39 @@ describe('trimOldToolOutputs keeps the last 2 rounds intact and compresses super
     expect(outputs[2]).toBe(big('R2'));
     expect(outputs[3]).toBe(big('R3'));
   });
+
+  it('shrinks the long string arguments of OLD write_file/edit_file calls (valid JSON, path kept), never the recent ones', () => {
+    const file = `export function f() {\n${'  return 1;\n'.repeat(400)}}\n`;
+    const msgs: ChatMessage[] = [{ role: 'user', content: 'goal' }];
+    for (let i = 0; i < 4; i++) {
+      const args = JSON.stringify({ path: `src/m${i}.js`, content: file });
+      msgs.push({ role: 'assistant', content: '', tool_calls: [{ id: `w${i}`, type: 'function', function: { name: 'write_file', arguments: args } }] });
+      msgs.push({ role: 'tool', tool_call_id: `w${i}`, name: 'write_file', content: 'ok' });
+    }
+    const { messages, changed } = trimOldToolOutputs(msgs);
+    expect(changed).toBe(2);
+    const calls = messages.flatMap((m) => m.tool_calls ?? []);
+    const old = JSON.parse(calls[0].function.arguments) as { path: string; content: string };
+    expect(old.path).toBe('src/m0.js');
+    expect(old.content).toMatch(/^\[… \d+ caratteri omessi: già applicati su disco/);
+    expect(calls[0].function.arguments.length).toBeLessThan(200);
+    expect(JSON.parse(calls[1].function.arguments).path).toBe('src/m1.js');
+    expect(calls[2].function.arguments).toBe(JSON.stringify({ path: 'src/m2.js', content: file }));
+    expect(calls[3].function.arguments).toBe(JSON.stringify({ path: 'src/m3.js', content: file }));
+    // short or non-JSON arguments are left untouched
+    const tiny: ChatMessage[] = [
+      { role: 'user', content: 'g' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'a', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+      { role: 'tool', tool_call_id: 'a', name: 'read_file', content: 'x' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'b', type: 'function', function: { name: 'write_file', arguments: `not json ${'y'.repeat(900)}` } }] },
+      { role: 'tool', tool_call_id: 'b', name: 'write_file', content: 'x' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c', type: 'function', function: { name: 'list_dir', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c', name: 'list_dir', content: 'x' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'd', type: 'function', function: { name: 'list_dir', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'd', name: 'list_dir', content: 'x' },
+    ];
+    expect(trimOldToolOutputs(tiny).changed).toBe(0);
+  });
 });
 
 describe('SessionWorkingMemory goal contract (requirements survive compaction, 0 GPU)', () => {

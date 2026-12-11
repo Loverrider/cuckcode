@@ -118,6 +118,17 @@ afterEach(async () => {
 });
 
 // ---------------------------------------------------------------- 1. shell.ts idle watchdog & partial output
+describe('shell.ts execution policy', () => {
+  it.runIf(process.platform === 'win32')('runs .ps1 scripts (npm.ps1) even when the machine policy is Restricted: Bypass for the child only', async () => {
+    const cwd = tmpDir('shell-policy');
+    fs.writeFileSync(path.join(cwd, 'probe.ps1'), 'Write-Output "ps1-ok"\n', 'utf8');
+    const res = await runPowerShell('Get-ExecutionPolicy; & ./probe.ps1', { cwd, timeoutMs: 30_000 });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toMatch(/Bypass/);
+    expect(res.stdout).toContain('ps1-ok');
+  }, 35_000);
+});
+
 describe('shell.ts idle/no-output hang detection', () => {
   it('kills a silent hanging command quickly via idleTimeoutMs instead of waiting for wall-clock timeout', async () => {
     const cwd = tmpDir('shell-idle');

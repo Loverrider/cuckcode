@@ -12,8 +12,22 @@ export interface PromptContext {
   vault?: { active: boolean; context: string } | null;
   /** Persistent cross-project/cross-chat memory block (<agent_memory>). */
   memory?: string | null;
+  /** Project memory (CUCK.md / AGENTS.md / CLAUDE.md): pre-rendered `<project_memory>` block, see renderProjectMemoryBlock. */
+  projectMemory?: string | null;
   /** /goal from a note: todo titles that must be kept verbatim in update_todo. */
   goalNoteTodos?: readonly string[];
+}
+
+/** `<project_memory file="…">…</project_memory>` preceded by one line telling the model how to treat it. */
+export function renderProjectMemoryBlock(file: string, text: string): string {
+  const safeFile = file.replace(/[^A-Za-z0-9._-]/g, '');
+  const safeText = text.replace(/<\/project_memory/gi, '<\\/project_memory');
+  return [
+    'Memoria di progetto: sono le regole proprie di questo progetto (comandi, convenzioni); seguile e aggiorna CUCK.md solo se l’utente lo chiede.',
+    `<project_memory file="${safeFile}">`,
+    safeText,
+    '</project_memory>',
+  ].join('\n');
 }
 
 export interface VaultAuditExtra {
@@ -73,7 +87,8 @@ const MODE_SECTIONS: Record<Mode, string[]> = {
   ],
   review: [
     'MODALITÀ: REVIEW (SOLA LETTURA — non modificare nulla).',
-    '- Segnala bug reali, race condition, edge case, sicurezza (injection, path traversal, segreti) e manutenibilità, ordinati per severità (Critico / Alto / Medio / Basso) con file e righe.',
+    '- Segnala bug reali, race condition, edge case, sicurezza (injection, path traversal, segreti) e manutenibilità.',
+    '- Formato: un elenco ordinato per severità `CRITICO | ALTO | MEDIO | BASSO`, ogni voce `file:riga — problema — correzione proposta`; poi `Verdetto: OK | DA CORREGGERE` e 1 riga di sintesi.',
   ],
   debug: [
     'MODALITÀ: DEBUG SCIENTIFICO.',
@@ -137,6 +152,9 @@ export function buildSystemPrompt(ctx: PromptContext): string {
   if (ctx.memory) {
     lines.push('', ctx.memory);
   }
+  if (ctx.projectMemory) {
+    lines.push('', ctx.projectMemory);
+  }
   if (ctx.goalNoteTodos && ctx.goalNoteTodos.length > 0 && ctx.mode === 'goal') {
     lines.push(
       '',
@@ -190,13 +208,95 @@ export function buildGoalAuditPrompt(goal: string, vault?: VaultAuditExtra | nul
     'Prima di concludere definitivamente:',
     '1. Verifica 1-a-1 OGNI requisito dell’obiettivo con `file:riga` reali: nessun modulo omesso, ridotto per «sicurezza/stabilità» o sostituito da un mockup/simulatore.',
     '2. Verifica il wiring end-to-end (entrypoint/UI → logica → API/buffer/stato reale) con almeno un controllo reale non interattivo che mostri un effetto osservabile (timeout 15–30s, mai prompt interattivi): compilare o aprire una GUI non basta.',
-    '3. Self-review del diff reale: `git_diff` se il workspace è un repo git, altrimenti `read_file` mirato sui punti toccati; cerca refusi, nomi di variabili/import storpiati, graffe/virgolette mancanti, blocchi duplicati o dimenticati e segnaposto tipo `// ...`.',
-    `4. Se trovi mancanze, errori o requisiti mancanti/simulati, sistemali subito con \`edit_file\` chirurgici (mai riscrivere file lunghi con \`write_file\`); se irrealizzabili, spiegalo e termina con \`${GOAL_BLOCKED}\`.`,
-    `5. Solo se TUTTO è realmente verificato e completo, rispondi con un riepilogo conciso dei file e delle verifiche e termina con \`${GOAL_COMPLETE}\`.`,
+    '3. Casi combinati: se l’obiettivo dichiara una regola che deve valere SEMPRE (es. «deve valere f(g(x)) uguale a x», idempotenza, ordinamento, unicità) o elenca più strutture/casi, aggiungi un test con UN input che li combina TUTTI insieme (annidamenti misti, elementi in ordine diverso, valori ai margini: 0, \'\', null, liste vuote) ed eseguilo davvero: i casi semplici già verdi non bastano.',
+    '4. Self-review del diff reale: `git_diff` se il workspace è un repo git, altrimenti `read_file` mirato sui punti toccati; cerca refusi, nomi di variabili/import storpiati, graffe/virgolette mancanti, blocchi duplicati o dimenticati e segnaposto tipo `// ...`.',
+    `5. Se trovi mancanze, errori o requisiti mancanti/simulati, sistemali subito con \`edit_file\` chirurgici (mai riscrivere file lunghi con \`write_file\`); se irrealizzabili, spiegalo e termina con \`${GOAL_BLOCKED}\`.`,
+    `6. Solo se TUTTO è realmente verificato e completo, rispondi con un riepilogo conciso dei file e delle verifiche e termina con \`${GOAL_COMPLETE}\`.`,
     ...extra,
+  ].join('\n');
+}
+
+/** Night shift: a cycle repeated the same failure (or made no progress): force a different strategy instead of ending the goal. */
+export function buildGoalRecoveryPrompt(goal: string, todos: readonly TodoItem[], what: string): string {
+  const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
+  return [
+    `RECUPERO AUTOMATICO /GOAL: nel ciclo precedente si è ripetuto questo problema — ${what}`,
+    `Obiettivo: ${goal}${list}`,
+    'CAMBIA STRATEGIA: rileggi con `read_file` il file esatto prima di modificarlo, prova un approccio alternativo ed esegui la verifica reale (build/test non interattivi).',
+    'Se la voce corrente è davvero impossibile adesso, lasciala `pending`, spiega il motivo in una riga e passa alla prossima voce `pending`. Mai fingere un completamento.',
+  ].join('\n');
+}
+
+/**
+ * Night shift: the model declared GOAL_BLOCKED for the first time. Before ending an unattended night, make it
+ * prove the block (exact command + error) and try a real alternative; a second GOAL_BLOCKED is accepted.
+ */
+export function buildGoalBlockedChallengePrompt(goal: string, todos: readonly TodoItem[], reason: string): string {
+  const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
+  return [
+    `VERIFICA DEL BLOCCO /GOAL: hai dichiarato il goal bloccato — «${reason.slice(0, 300)}».`,
+    `Obiettivo: ${goal}${list}`,
+    'Prima di fermare il lavoro notturno dimostra che il blocco è reale e oggettivo:',
+    '1. Riproduci la causa con un comando non interattivo (`run_command`) e riporta il comando esatto e l’errore esatto.',
+    '2. Prova almeno UN approccio alternativo concreto (altra API built-in, altro file, correzione della causa radice). Requisiti difficili o lunghi NON sono un blocco.',
+    '3. Se una sola voce è impossibile, lasciala `pending` con il motivo e continua con le altre voci `pending`.',
+    `Solo se dopo questa verifica il blocco resta oggettivo e riguarda l’intero obiettivo, termina di nuovo con \`${GOAL_BLOCKED}\` citando comando ed errore.`,
+  ].join('\n');
+}
+
+/** Night shift: the deadline is near. Stabilise only the current item, verify, no new features. */
+export function buildGoalWrapUpPrompt(goal: string, todos: readonly TodoItem[], minutesLeft: number): string {
+  const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
+  return [
+    `CHIUSURA /GOAL: restano circa ${Math.max(0, Math.round(minutesLeft))} minuti alla scadenza.`,
+    `Obiettivo: ${goal}${list}`,
+    'Porta a termine e stabilizza SOLO la voce corrente, esegui la verifica reale (build/test non interattivi), aggiorna `update_todo`. Niente nuove funzionalità né nuove voci.',
+    `Termina con \`${GOAL_COMPLETE}\` solo se OGNI voce è completata e verificata; altrimenti riepiloga ciò che resta da fare.`,
   ].join('\n');
 }
 
 export function stripGoalMarkers(text: string): string {
   return text.replace(GOAL_MARKER_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** /review without arguments: the uncommitted diff first (git repo), else the last commit; outside git, the most relevant files. */
+export function buildReviewPrompt(isGitRepo: boolean): string {
+  if (!isGitRepo) {
+    return 'Esegui una revisione di codice e sicurezza dei file più rilevanti del workspace (non è un repo git: parti da `list_dir` e leggi i sorgenti principali con `read_file`).';
+  }
+  return [
+    'Esegui una revisione di codice e sicurezza partendo dalle modifiche non committate: chiama `git_diff` (e `git_status` per i file nuovi).',
+    'Se non ci sono modifiche non committate, rivedi l’ultimo commit: `git show --stat HEAD` con `run_command`, poi `read_file` mirati sui file toccati.',
+    'Leggi il contesto attorno alle righe modificate prima di giudicare. Chiudi col formato richiesto (severità, `Verdetto`).',
+  ].join('\n');
+}
+
+/**
+ * /init: one-shot turn that explores the project, verifies the real commands and writes (or updates) CUCK.md.
+ * `existing` = current CUCK.md text (null = file missing).
+ */
+export function buildInitPrompt(existing: string | null): string {
+  const lines = [
+    existing === null
+      ? 'COMANDO /INIT: crea `CUCK.md` nella root del workspace: la memoria di progetto che verrà caricata nel system prompt a ogni turno.'
+      : 'COMANDO /INIT: aggiorna `CUCK.md` nella root del workspace (memoria di progetto caricata nel system prompt a ogni turno).',
+    '',
+    'Procedura:',
+    '1. Esplora in sola lettura: `list_dir` della root e `read_file` dei manifest presenti (package.json, pyproject.toml, *.csproj / *.sln, Cargo.toml, go.mod, Makefile, README). Non leggere tutto il codice.',
+    '2. Individua i comandi REALI di build, test, lint e avvio (dagli script dei manifest, non inventati).',
+    '3. ESEGUI una volta con `run_command` il comando di test (o, se non esiste, di build) per verificarlo: segna con ✓ solo i comandi che hai davvero visto riuscire.',
+    '4. Scrivi `CUCK.md` (max 60 righe, in italiano, conciso: nessuna ovvietà) con ESATTAMENTE queste sezioni:',
+    '   `## Comandi` (build / test / lint / run; ✓ sui verificati) · `## Struttura` (cartelle e file chiave, 1 riga ciascuno) · `## Convenzioni` (stile, nomi, regole del repo) · `## Da non toccare` (file generati, vendor, segreti) · `## Note`.',
+    '5. Chiudi con un riepilogo di 3 righe: cosa hai scritto, cosa hai verificato, cosa manca.',
+  ];
+  if (existing !== null) {
+    lines.push(
+      '',
+      'CUCK.md esiste già: aggiornalo con `edit_file` mirati (non riscriverlo da zero) e conserva INTEGRALMENTE il testo sotto `## Note` scritto dall’utente. Contenuto attuale (se termina con «[… troncato]» rileggilo con `read_file`):',
+      '<cuck_md_attuale>',
+      existing.replace(/<\/cuck_md_attuale/gi, '<\\/cuck_md_attuale').slice(0, 4000),
+      '</cuck_md_attuale>',
+    );
+  }
+  return lines.join('\n');
 }
