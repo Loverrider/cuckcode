@@ -444,6 +444,9 @@ const JSX_HINTS = [/return\s*\(?\s*<[A-Za-z>]/, /=>\s*\(?\s*<[A-Za-z>]/, /^\s*\/
 
 async function checkJavaScript(absPath: string, content: string, o: DiagnosticsOptions, started: number): Promise<DiagnosticsResult> {
   const checker = 'node --check';
+  // Decided before running node: its verdict on JSX/Flow differs between versions (Node 22 exits 0 on JSX, newer
+  // versions report a SyntaxError), so neither "ok" nor an error from node is trustworthy for such files.
+  if (JSX_HINTS.some((r) => r.test(content))) return skipped(checker, 'JSX/Flow: controllo saltato', started);
   const p = await runProc(o.nodePath ?? process.execPath, ['--check', absPath], {
     timeoutMs: o.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     signal: o.signal,
@@ -455,7 +458,6 @@ async function checkJavaScript(absPath: string, content: string, o: DiagnosticsO
   if (p.code === 0) return build(checker, [], started);
   const msg = /^SyntaxError: (.*)$/m.exec(p.stderr);
   if (!msg) return skipped(checker, 'controllo node non riuscito', started);
-  if (JSX_HINTS.some((r) => r.test(content))) return skipped(checker, 'JSX/Flow: controllo saltato', started);
   const ln = /^.*:(\d+)\s*$/m.exec(p.stderr);
   let column: number | null = null;
   const errLines = p.stderr.split(/\r?\n/);

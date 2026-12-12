@@ -173,6 +173,11 @@ describe('runSyntaxDiagnostics', () => {
     const r3 = await runSyntaxDiagnostics(jsx, jsxContent, { timeoutMs: 10000 });
     expect(r3.status).toBe('skipped');
     expect(r3.note).toContain('JSX');
+
+    // JSX is skipped before node runs: node's verdict on JSX depends on its version (Node 22 exits 0).
+    const r4 = await runSyntaxDiagnostics(jsx, jsxContent, { timeoutMs: 10000, nodePath: path.join(d, 'no-such-node.exe') });
+    expect(r4.status).toBe('skipped');
+    expect(r4.note).toContain('JSX');
   });
 
   it('typescript and unsupported are skipped', async () => {
