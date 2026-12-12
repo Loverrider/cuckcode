@@ -113,6 +113,11 @@ async function boot(): Promise<void> {
     },
     onNotesUsed: (paths) => memory.recordVaultNoteUse(projectKeyOf(workspace?.getInfo() ?? null) ?? workspace?.getRoot() ?? null, paths),
     onWriteDirChanged: () => memorySync?.schedule(),
+    semantic: {
+      qwenRoot: getQwenRoot,
+      storeDir: path.join(userData, 'vault-embeddings'),
+      isBusy: () => agent.getState().running,
+    },
   });
   workspace = new WorkspaceService({
     git,
@@ -234,6 +239,7 @@ async function boot(): Promise<void> {
     ) {
       void vault.select();
     }
+    if (next.vaultSemantic !== prev.vaultSemantic || next.vaultEmbedModel !== prev.vaultEmbedModel) vault.onSettingsChanged();
   });
   nativeTheme.on('updated', applyOverlay);
 

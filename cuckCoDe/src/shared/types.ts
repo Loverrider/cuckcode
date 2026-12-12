@@ -65,6 +65,10 @@ export interface Settings {
   vaultContextScriptApproved: string[];
   /** Hard cap of injected vault tokens per turn across the 3 channels (1800–2400). */
   vaultBudgetTokens: number;
+  /** Opt-in (default false): hybrid retrieval = BM25 + local CPU embeddings fused with RRF. Off or unavailable = plain BM25. */
+  vaultSemantic: boolean;
+  /** GGUF file name inside <qwenRoot>/models/embed/ (basename only; must be a known profile). */
+  vaultEmbedModel: string;
   // ---- Projects & chats (sidebar)
   /** Project roots shown in the sidebar, in order (main worktree paths). */
   projects: string[];
@@ -421,6 +425,20 @@ export type VaultArea = 'web' | 'codice' | 'agenti' | 'ai' | 'sicurezza' | 'gioc
 export type VaultChannel = 'quality' | 'errors' | 'spec';
 export type LessonCategory = 'Fixes' | 'Decisions' | 'Sessions';
 
+/** State of the optional semantic (embedding) search; mirrors the Vault panel status line. */
+export interface VaultSemanticStatus {
+  state: 'off' | 'starting' | 'indexing' | 'ready' | 'unavailable';
+  /** indexing: sections embedded so far / to embed. */
+  done?: number;
+  total?: number;
+  /** ready: sections in the vector store. */
+  sections?: number;
+  /** Embedding model file name. */
+  model?: string;
+  /** unavailable: why. */
+  reason?: string;
+}
+
 export interface VaultInfo {
   /** Active vault folder (dedicated takes exclusive precedence over global). */
   path: string | null;
@@ -437,6 +455,7 @@ export interface VaultInfo {
   writable: boolean;
   hasContextScript: boolean;
   error: string | null;
+  semantic: VaultSemanticStatus;
 }
 
 export interface VaultInjection {
@@ -514,6 +533,7 @@ export interface LessonDraft {
 
 export type VaultEvent =
   | { type: 'info'; info: VaultInfo }
+  | { type: 'semantic'; status: VaultSemanticStatus }
   | { type: 'turn'; context: VaultTurnContext }
   | { type: 'lesson'; lesson: LessonDraft }
   | { type: 'lesson:saved'; lesson: LessonDraft }

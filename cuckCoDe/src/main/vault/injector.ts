@@ -78,6 +78,8 @@ export interface InjectInput {
   errorMatches?: readonly ErrorMatch[];
   /** Extra spec notes (vault-relative paths), e.g. the notes linked from a /goal note. */
   specNotes?: readonly string[];
+  /** Semantic hits for `rankText ?? prompt` (computed by the caller; absent/empty = plain BM25). */
+  semantic?: readonly { sectionId: string; cosine: number }[];
   now?: () => number;
 }
 
@@ -197,6 +199,7 @@ function rankedItems(input: InjectInput, mandatory: Set<string>, taken: Set<stri
     stack: input.stack,
     excluded,
     mandatory,
+    semantic: input.semantic,
     excludePrefixes: ['_cuckCoDe/'], // the app's own notes (memory, fixes, sessions) are never auto-injected as quality context
     limit: 40,
   });

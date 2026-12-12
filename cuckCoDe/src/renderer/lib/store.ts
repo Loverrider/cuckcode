@@ -496,6 +496,9 @@ export const useStore = create<Store>((set, get) => {
         case 'info':
           set({ vaultInfo: e.info });
           break;
+        case 'semantic':
+          set((s) => (s.vaultInfo ? { vaultInfo: { ...s.vaultInfo, semantic: e.status } } : {}));
+          break;
         case 'turn':
           set({ vaultTurn: e.context });
           break;

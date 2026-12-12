@@ -526,6 +526,24 @@ Cambio workspace/worktree → ricalcolo e re-index se il vault cambia.
   auth/token/password/xss/sql injection/owasp/sicurezza → `sicurezza`; agente/llm/prompt/mcp/rag → `agenti`/`ai`;
   roblox/luau/blender/unity/godot/3d/gioco → `giochi`). Sempre almeno `codice` quando si modifica codice.
 
+#### 6.4.1 Ricerca semantica ibrida (opzionale, `semantic-index.ts`, `embed-profiles.ts`, `semantic-sections.ts`)
+Criterio: **precisione prima del richiamo** — poche note pertinenti, mai contesto irrilevante (induce risposte inventate).
+- **Spenta di default** (`settings.vaultSemantic=false`) finché la soglia non è calibrata con `scripts/eval/vault-retrieval.ts`. Spenta, oppure server/indice non pronti,
+  oppure query oltre il timeout: il percorso è **identico** al solo BM25 (`rankSections` con `semantic` assente = codice invariato; testato).
+- Modello: `settings.vaultEmbedModel` = nome file in `<qwenRoot>/models/embed/` (default `embeddinggemma-300M-Q8_0.gguf`). Il registro `EMBED_PROFILES`
+  fissa per file pooling, prefissi query/documento, `maxChars` 2000 e `minCosine` (soglia di rilevanza, per ora 0.0); un file non in registro è "non disponibile" (niente indovinelli).
+- `SemanticIndex` (di proprietà di `VaultService`) gestisce un `EmbedServer` su CPU (`llama-server --embeddings`, porta 8091, 2 thread, priorità bassa) e lo store in
+  `<userData>/vault-embeddings/` (chiave sha1(realpath vault | modello)). Avvio all'attivazione e alla scelta del vault; stop (e abort della sync) a setting off, cambio vault, `before-quit`.
+  Una porta già occupata o un `pid` non nostro → `non disponibile` (mai usato un processo estraneo).
+- **Indicizzazione solo a riposo**: `syncStore` non avvia batch finché `AgentRunner` è occupato (turno/goal). Sync iniziale dopo la scelta del vault; re-sync incrementale
+  (debounce 10 s) dopo le modifiche del watcher: si ri-embeddano solo le sezioni con hash cambiato. Mai `_cuckCoDe/`. Store salvato dopo ogni sync e allo stop.
+- Query: `semanticHits(query)` = top-120 per coseno `>= minCosine`, timeout rigido 1500 ms sull'embedding della query (poi `[]` e una riga di log: il turno non attende).
+  Calcolata in `prepareTurn` / `vault_search` e passata al ranker puro in `RankOptions.semantic`.
+- Fusione: RRF (k=60) tra i candidati BM25 (top 120) e la lista semantica; punteggio riportato sulla scala BM25, poi invariati area/stack/obbligatorie/graph 1-hop e i limiti di
+  ogni consumatore. Le sezioni trovate solo dalla ricerca semantica hanno motivo `semantica`.
+- UI: riga di stato sotto gli interruttori del pannello Vault (`spenta | avvio… | indicizzazione N/M | pronta (N sezioni, modello X) | non disponibile: motivo`) e Switch `vault-semantic`;
+  `VaultInfo.semantic` + evento `{type:'semantic'}`.
+
 ### 6.5 Iniezione a 3 canali (`injector.ts`) — budget rigido `settings.vaultBudgetTokens` (default 2400, clamp 1800–2400)
 Calcolata una volta per turno utente (riusata nei round tool del turno), inserita nel **system prompt** (non si accumula nella cronologia).
 1. **Qualità codice & grafiche** (~45% del budget): `hardRules` di `vault-context.cjs brief <area>` per le aree rilevate (solo se lo script

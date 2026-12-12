@@ -215,7 +215,7 @@ export function registerIpc(d: IpcDeps): void {
   handle('vault:unlinkProject', () => d.vault.unlinkProject());
   handle('vault:reindex', () => d.vault.reindex());
   handle('vault:search', (q, area) =>
-    d.vault.search(vStr(q, 'query', 500), area === undefined || area === null || area === '' ? undefined : vEnum<VaultArea>(area, 'area', ALL_AREAS)),
+    d.vault.searchHybrid(vStr(q, 'query', 500), area === undefined || area === null || area === '' ? undefined : vEnum<VaultArea>(area, 'area', ALL_AREAS)),
   );
   handle('vault:suggest', (prefix) => d.vault.suggest(vStr(prefix, 'prefix', 200, true)));
   handle('vault:readNote', (p, heading) =>

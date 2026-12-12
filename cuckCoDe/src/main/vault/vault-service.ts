@@ -14,6 +14,7 @@ import type {
   VaultNoteContent,
   VaultNoteSuggestion,
   VaultSearchHit,
+  VaultSemanticStatus,
   VaultTurnContext,
 } from '../../shared/types';
 import type { ChatMessage } from '../agent/chat-types';
@@ -27,6 +28,7 @@ import { SKIP_DIRS, VaultIndex } from './indexer';
 import { archiveCompaction, type ArchiveMeta, type ArchiveResult } from './lossless';
 import { extractWikilinks, isModelProposal, parseFrontmatter } from './markdown';
 import { rankSections } from './ranker';
+import { SemanticIndex, type SemanticHit, type SemanticIndexOptions } from './semantic-index';
 import { isInWriteDir, isManagedNotePath, isVaultApproved, resolveInVault, vaultRelative, writeManagedNote, writeNewNote } from './vault-paths';
 import { buildProposalDraft, linkTitlesFromTurn, saveLessonDraft } from './writeback';
 
@@ -51,6 +53,8 @@ export interface VaultServiceOptions {
   onNotesUsed?: (paths: string[]) => void;
   /** A note under `_cuckCoDe/` changed on disk (watcher, or saved by the app): the memory notes may need a read-back / rewrite. */
   onWriteDirChanged?: (rel: string) => void;
+  /** Semantic (embedding) search host; without it the vault is BM25-only whatever the settings say. */
+  semantic?: Omit<SemanticIndexOptions, 'getSettings' | 'onStatus'>;
 }
 
 /** First line of vault_read for a note proposed by the model (type: proposal / fonte: modello). */
@@ -101,6 +105,7 @@ function emptyInfo(): VaultInfo {
     writable: false,
     hasContextScript: false,
     error: null,
+    semantic: { state: 'off' },
   };
 }
 
@@ -125,14 +130,36 @@ export class VaultService {
   private lastTurn: VaultTurnContext | null = null;
   private stackCache = new Map<string, string[]>();
   private turnSeq = 0;
+  private readonly semantic: SemanticIndex | null;
 
   constructor(private readonly o: VaultServiceOptions) {
     this.script = new ContextScript(o.scriptRunner);
+    this.semantic = o.semantic
+      ? new SemanticIndex({
+          ...o.semantic,
+          getSettings: () => this.o.getSettings(),
+          onStatus: (status) => this.emit({ type: 'semantic', status }),
+        })
+      : null;
   }
 
   // ------------------------------------------------------------ state
   getInfo(): VaultInfo {
-    return { ...this.info };
+    return { ...this.info, semantic: this.semanticStatus() };
+  }
+
+  private semanticStatus(): VaultSemanticStatus {
+    return this.semantic?.getStatus() ?? { state: 'off' };
+  }
+
+  /** vaultSemantic / vaultEmbedModel changed: start or stop the embedding server and index. */
+  onSettingsChanged(): void {
+    void this.semantic?.onSettingsChanged().catch(() => undefined);
+  }
+
+  /** Semantic startup and queued syncs finished (tests). */
+  async semanticSettled(): Promise<void> {
+    await this.semantic?.settled();
   }
 
   isActive(): boolean {
@@ -264,6 +291,7 @@ export class VaultService {
       this.index = null;
       this.scriptPath = null;
       this.info = { ...emptyInfo(), error: choice.error };
+      void this.semantic?.attach(null).catch(() => undefined);
       this.emit({ type: 'info', info: this.getInfo() });
       return this.getInfo();
     }
@@ -284,6 +312,7 @@ export class VaultService {
         writable,
         hasContextScript: this.scriptPath !== null,
         error: choice.error,
+        semantic: { state: 'off' },
       };
       this.startWatcher(choice.path);
     } catch (err) {
@@ -291,6 +320,7 @@ export class VaultService {
       this.scriptPath = null;
       this.info = { ...emptyInfo(), path: choice.path, source: choice.source, dedicatedFrom: choice.dedicatedFrom, error: `Indicizzazione non riuscita: ${(err as Error).message}` };
     }
+    void this.semantic?.attach(this.index).catch(() => undefined);
     this.emit({ type: 'info', info: this.getInfo() });
     return this.getInfo();
   }
@@ -367,6 +397,7 @@ export class VaultService {
     for (const rel of files) await index.updateFile(rel).catch(() => false);
     for (const rel of files) if (isInWriteDir(rel)) this.notifyWriteDir(rel);
     if (files.length > 0 && this.index === index) {
+      if (files.some((f) => !isInWriteDir(f))) this.semantic?.noteChanged();
       this.info = { ...this.info, ...index.stats, indexedAt: Date.now() };
       this.emit({ type: 'info', info: this.getInfo() });
     }
@@ -382,10 +413,11 @@ export class VaultService {
 
   dispose(): void {
     this.closeWatcher();
+    void this.semantic?.dispose().catch(() => undefined);
   }
 
   // ------------------------------------------------------------ read API (UI + tools)
-  search(query: string, area?: VaultArea, limit = 12): VaultSearchHit[] {
+  search(query: string, area?: VaultArea, limit = 12, semantic?: readonly SemanticHit[]): VaultSearchHit[] {
     const index = this.index;
     if (!index || typeof query !== 'string' || !query.trim()) return [];
     const stack = this.stackCache.get(this.o.getWorkspace().root ?? '') ?? [];
@@ -396,6 +428,7 @@ export class VaultService {
       excluded: this.excluded,
       onlyArea: area,
       limit: limit * 2,
+      semantic,
     });
     const hits: VaultSearchHit[] = [];
     for (const r of ranked) {
@@ -410,6 +443,18 @@ export class VaultService {
       if (hits.length >= limit) break;
     }
     return hits;
+  }
+
+  /** Semantic hits for a query: [] when the feature is off, not ready or too slow (never throws, never waits past its timeout). */
+  private async semanticFor(query: string): Promise<SemanticHit[]> {
+    if (!this.semantic || !query.trim()) return [];
+    return this.semantic.semanticHits(query).catch(() => []);
+  }
+
+  /** `search` with the semantic candidates fused in when the semantic index is ready. */
+  async searchHybrid(query: string, area?: VaultArea, limit = 12): Promise<VaultSearchHit[]> {
+    if (!this.index || typeof query !== 'string' || !query.trim()) return [];
+    return this.search(query, area, limit, await this.semanticFor(query));
   }
 
   suggest(prefix: string): VaultNoteSuggestion[] {
@@ -503,10 +548,10 @@ export class VaultService {
   }
 
   /** Output of the vault_search tool: top 6 sections. */
-  toolSearch(query: string, area?: string): string {
+  async toolSearch(query: string, area?: string): Promise<string> {
     if (!this.index) return 'Vault Brain non attivo: nessun vault collegato.';
     const a = area && isVaultArea(area) ? area : undefined;
-    const hits = this.search(query, a, 6);
+    const hits = await this.searchHybrid(query, a, 6);
     if (hits.length === 0) return 'Nessun risultato nel vault.';
     return hits
       .map((h, i) => `${i + 1}. ${h.path}${h.heading ? `#${h.heading}` : ''} (score ${h.score}, area ${h.area})\n   ${h.snippet}`)
@@ -578,6 +623,7 @@ export class VaultService {
       const m = lookupError(index, sig, this.excluded);
       if (m && !errorMatches.some((x) => x.path === m.path && x.heading === m.heading)) errorMatches.push(m);
     }
+    const semantic = await this.semanticFor(req.rankText ?? req.prompt);
     const result = buildInjection({
       turnId: `turn-${++this.turnSeq}`,
       prompt: req.prompt,
@@ -591,6 +637,7 @@ export class VaultService {
       briefs,
       errorMatches,
       specNotes: req.specNotes,
+      semantic,
     });
     const marked = result.context.injections.map((i) => (this.pinned.has(i.id) || this.pinned.has(i.path) ? { ...i, pinned: true } : i));
     const context = { ...result.context, injections: marked };

@@ -31,6 +31,7 @@ import type {
   VaultArea,
   VaultEvent,
   VaultInfo,
+  VaultSemanticStatus,
   VaultInjection,
   VaultNoteContent,
   VaultNoteSuggestion,
@@ -427,6 +428,8 @@ export function createMockApi(): CuckApi {
     vaultUseContextScript: true,
     vaultContextScriptApproved: [VAULT_PATH],
     vaultBudgetTokens: 2400,
+    vaultSemantic: false,
+    vaultEmbedModel: 'embeddinggemma-300M-Q8_0.gguf',
     projects: [MAIN_PATH, SITE_PATH, BACKUP_PATH],
     collapsedProjects: [BACKUP_PATH],
     lastChat: { projectRoot: MAIN_PATH, chatId: 'chat-demo-1' },
@@ -932,6 +935,7 @@ export function createMockApi(): CuckApi {
     writable: true,
     hasContextScript: true,
     error: null,
+    semantic: { state: 'off' },
   };
   let turn: VaultTurnContext = {
     turnId: 'turn-1',
@@ -1214,6 +1218,11 @@ export function createMockApi(): CuckApi {
       get: async () => ({ ...settings }),
       update: async (patch) => {
         settings = { ...settings, ...patch };
+        if (patch.vaultSemantic !== undefined || patch.vaultEmbedModel !== undefined) {
+          const status: VaultSemanticStatus = settings.vaultSemantic ? { state: 'ready', sections: vaultInfo.sectionCount, model: settings.vaultEmbedModel } : { state: 'off' };
+          vaultInfo = { ...vaultInfo, semantic: status };
+          vaultCh.emit({ type: 'semantic', status });
+        }
         return { ...settings };
       },
     },

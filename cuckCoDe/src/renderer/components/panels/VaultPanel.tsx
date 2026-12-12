@@ -1,6 +1,7 @@
 import { Check, Eye, EyeOff, Pin, PinOff, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { LessonDraft, VaultChannel, VaultInjection, VaultSearchHit } from '../../../shared/types';
+import { formatSemanticStatus } from '../../../shared/vault-semantic';
 import { api } from '../../lib/api';
 import { cleanError } from '../../lib/errors';
 import { basename, shortPath } from '../../lib/format';
@@ -147,7 +148,18 @@ function VaultSwitches() {
         >
           Usa vault-context.cjs
         </Switch>
+        <Switch
+          checked={settings.vaultSemantic}
+          onChange={(v) => void patch({ vaultSemantic: v })}
+          title="Affianca a BM25 una ricerca per significato con un modello di embedding locale su CPU (si indicizza solo quando l’agente è fermo). Se non è pronta, la ricerca resta BM25."
+          testId="vault-semantic"
+        >
+          Ricerca semantica (embedding locale)
+        </Switch>
       </div>
+      <p className="vp-semantic" role="status" data-testid="vault-semantic-status">
+        {formatSemanticStatus(settings.vaultSemantic ? info?.semantic : null)}
+      </p>
     </Block>
   );
 }

@@ -124,6 +124,7 @@ async function main(): Promise<void> {
     const rows: Record<string, unknown>[] = [];
     const tally: Record<string, { n: number; bm25: number; emb: number; hyb: number; mrrB: number; mrrE: number; mrrH: number }> = {};
     const queryMs: number[] = [];
+    const cosStats: { targetCos: number; wrongCos: number[] }[] = [];
     for (const q of queries) {
       const areas = detectTurnAreas({ prompt: q.query });
       const ranked = rankSections(index, { query: q.query, areas, excludePrefixes: ['_cuckCoDe/'], limit: 120 });
@@ -131,7 +132,14 @@ async function main(): Promise<void> {
       const tq = Date.now();
       const qv = await embedQuery(client, profile, q.query);
       queryMs.push(Date.now() - tq);
-      const embIds = store.topK(qv, 120).map((h) => h.key);
+      const embHits = store.topK(qv, 120);
+      const embIds = embHits.map((h) => h.key);
+      // Relevance-floor calibration: best cosine of the target note vs best cosine of the non-target notes in the top 5.
+      const allHits = store.topK(qv, store.size);
+      const targetCos = allHits.find((h) => h.key.split('#')[0] === q.target)?.score ?? 0;
+      const wrongTop = uniqueNotes(embIds, 5).filter((n) => n !== q.target);
+      const wrongCos = wrongTop.map((n) => embHits.find((h) => h.key.split('#')[0] === n)?.score ?? 0);
+      cosStats.push({ targetCos, wrongCos });
       const hybIds = fuseTopK([bm25Ids, embIds], 120);
       const lists = { bm25: uniqueNotes(bm25Ids, 20), emb: uniqueNotes(embIds, 20), hyb: uniqueNotes(hybIds, 20) };
       const rank = (l: string[]): number => l.indexOf(q.target) + 1;
@@ -159,6 +167,13 @@ async function main(): Promise<void> {
       ]),
     );
     queryMs.sort((a, b) => a - b);
+    // For each floor: share of targets kept vs share of wrong top-5 notes dropped.
+    const floors = [0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6].map((t) => {
+      const kept = cosStats.filter((c) => c.targetCos >= t).length / cosStats.length;
+      const wrong = cosStats.flatMap((c) => c.wrongCos);
+      const dropped = wrong.length ? wrong.filter((w) => w < t).length / wrong.length : 0;
+      return { floor: t, targetsKept: kept, wrongDropped: dropped };
+    });
     const report = {
       model: profile.id,
       threads,
@@ -169,6 +184,7 @@ async function main(): Promise<void> {
       serverRssMb: rssMb,
       queryMsMedian: queryMs[Math.floor(queryMs.length / 2)],
       summary,
+      floors,
       rows,
     };
     fs.writeFileSync(outFile, JSON.stringify(report, null, 2));
@@ -176,6 +192,7 @@ async function main(): Promise<void> {
       const f = (x: number): string => (x * 100).toFixed(0).padStart(3) + '%';
       console.log(`${k.padEnd(14)} n=${String(s.n).padStart(2)}  recall@5 bm25 ${f(s.recallAt5.bm25)}  emb ${f(s.recallAt5.emb)}  hyb ${f(s.recallAt5.hyb)}   MRR bm25 ${s.mrrAt20.bm25.toFixed(2)} emb ${s.mrrAt20.emb.toFixed(2)} hyb ${s.mrrAt20.hyb.toFixed(2)}`);
     }
+    for (const f of floors) console.log(`floor ${f.floor.toFixed(2)}: targets kept ${(f.targetsKept * 100).toFixed(0)}%, wrong top-5 dropped ${(f.wrongDropped * 100).toFixed(0)}%`);
     console.log(`query embedding median ${report.queryMsMedian} ms; report: ${outFile}`);
   } finally {
     await server.stop();

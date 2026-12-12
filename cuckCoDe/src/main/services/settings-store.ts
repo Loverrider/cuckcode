@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Settings } from '../../shared/types';
 import { isLoopbackUrl } from '../agent/security';
+import { DEFAULT_EMBED_MODEL, isEmbedModelFile } from '../vault/embed-profiles';
 import { isVaultApproved, vaultApprovalKey } from '../vault/vault-paths';
 import { normalizeProjectKey } from './chat-store';
 
@@ -53,6 +54,8 @@ export const DEFAULT_SETTINGS: Settings = {
   vaultUseContextScript: false,
   vaultContextScriptApproved: [],
   vaultBudgetTokens: 2400,
+  vaultSemantic: false,
+  vaultEmbedModel: DEFAULT_EMBED_MODEL,
   projects: [],
   collapsedProjects: [],
   lastChat: null,
@@ -103,6 +106,9 @@ export function validatePatch(patch: unknown, base: Settings = DEFAULT_SETTINGS)
   }
   if ('startScript' in out && !isBareScriptName(out.startScript as string)) {
     throw new Error('startScript deve essere il nome di un file .ps1 (senza percorso e senza "..").');
+  }
+  if ('vaultEmbedModel' in out && !isEmbedModelFile(out.vaultEmbedModel)) {
+    throw new Error('vaultEmbedModel deve essere il nome di un file .gguf (senza percorso e senza "..").');
   }
   if ('qwenRoot' in out && out.qwenRoot !== '') {
     const root = out.qwenRoot as string;
@@ -219,6 +225,8 @@ export function mergeSettings(base: Settings, patch: Partial<Settings>): Setting
     vaultUseContextScript: m.vaultUseContextScript === true,
     vaultContextScriptApproved: approvedList(m.vaultContextScriptApproved),
     vaultBudgetTokens: num(m.vaultBudgetTokens, DEFAULT_SETTINGS.vaultBudgetTokens, 1800, 2400, true),
+    vaultSemantic: m.vaultSemantic === true,
+    vaultEmbedModel: isEmbedModelFile(m.vaultEmbedModel) ? m.vaultEmbedModel : DEFAULT_EMBED_MODEL,
     projects: pathList(m.projects),
     collapsedProjects: pathList(m.collapsedProjects),
     lastChat: isLastChat(m.lastChat) ? { projectRoot: m.lastChat.projectRoot, chatId: m.lastChat.chatId } : null,

@@ -501,7 +501,7 @@ export interface ToolContext {
 
 export interface VaultToolHost {
   isActive(): boolean;
-  toolSearch(query: string, area?: string): string;
+  toolSearch(query: string, area?: string): string | Promise<string>;
   toolRead(path: string, heading?: string, startLine?: number): Promise<string>;
   proposeNote(args: { category: unknown; title: unknown; content: unknown; links?: unknown }, project: string): LessonDraft;
 }
@@ -1100,7 +1100,7 @@ async function runCommandTool(args: Record<string, unknown>, ctx: ToolContext): 
 async function vaultTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const vault = ctx.vault;
   if (!vault?.isActive()) return fail('Vault Brain non attivo: nessun vault collegato.');
-  if (name === 'vault_search') return done(vault.toolSearch(str(args, 'query'), str(args, 'area', false) || undefined));
+  if (name === 'vault_search') return done(await vault.toolSearch(str(args, 'query'), str(args, 'area', false) || undefined));
   if (name === 'vault_read') {
     return done(await vault.toolRead(str(args, 'path'), str(args, 'heading', false) || undefined, int(args, 'start_line')));
   }

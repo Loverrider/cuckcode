@@ -111,6 +111,12 @@
 .vp-switches .switch {
   height: 26px;
 }
+.vp-semantic {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+}
 
 /* budget meter */
 .vp-budget {
