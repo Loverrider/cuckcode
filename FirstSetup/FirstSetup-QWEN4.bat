@@ -316,13 +316,41 @@ if ($nvidiaSmiPath) {
   }
 }
 
-if ($gpuBackend -ne "cuda") {
-  $nonMsGpu = $videoControllers | Where-Object { $_.Name -and $_.Name -notmatch "Microsoft Basic" } | Select-Object -First 1
-  if ($nonMsGpu) {
-    $gpuName = $nonMsGpu.Name
-    if ($nonMsGpu.AdapterRAM -gt 0) {
-      $gpuVramMiB = [int]([math]::Round($nonMsGpu.AdapterRAM / 1MB))
+# VRAM di una scheda non NVIDIA. Win32_VideoController.AdapterRAM e' un intero a 32 bit e si ferma a 4 GB
+# (una RX 7700 XT da 12 GB risulta 4095 MiB): si legge il valore a 64 bit che il driver scrive nel registro
+# (HardwareInformation.qwMemorySize, chiave della classe "Display"), e AdapterRAM resta solo come ripiego.
+function Get-AdapterVramMiB($Controller) {
+  $best = 0
+  try {
+    $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    foreach ($k in @(Get-ChildItem -LiteralPath $classKey -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+      $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+      if (-not $p -or $p.DriverDesc -ne $Controller.Name) { continue }
+      $raw = $p.'HardwareInformation.qwMemorySize'
+      $bytes = [uint64]0
+      if ($raw -is [byte[]] -and $raw.Length -ge 8) { $bytes = [BitConverter]::ToUInt64($raw, 0) }
+      elseif ($raw -ne $null -and $raw -isnot [byte[]]) { $bytes = [uint64]$raw }
+      $mib = [int]([math]::Round($bytes / 1MB))
+      if ($mib -gt $best) { $best = $mib }
     }
+  } catch {}
+  if ($best -le 0 -and $Controller.AdapterRAM -gt 0) {
+    $best = [int]([math]::Round([uint64]$Controller.AdapterRAM / 1MB))
+  }
+  return $best
+}
+
+if ($gpuBackend -ne "cuda") {
+  # Con piu schede (es. grafica integrata Intel + AMD dedicata) si usa quella con piu VRAM.
+  $bestGpu = $null
+  $bestVram = -1
+  foreach ($vc in @($videoControllers | Where-Object { $_.Name -and $_.Name -notmatch "Microsoft Basic" })) {
+    $vram = Get-AdapterVramMiB $vc
+    if ($vram -gt $bestVram) { $bestGpu = $vc; $bestVram = $vram }
+  }
+  if ($bestGpu) {
+    $gpuName = $bestGpu.Name
+    if ($bestVram -gt 0) { $gpuVramMiB = $bestVram }
     $gpuBackend = "vulkan"
   }
 }
