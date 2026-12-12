@@ -27,6 +27,9 @@ cuckCoDe/.vitest/
 # Runtime state and local launchers
 _tmp/
 start-cuckCoDe.cmd
+# Backups FirstSetup makes before replacing something already installed
+llama.cpp.bak-*/
+start-server.ps1.bak-*
 
 # Secrets and local environment
 .env

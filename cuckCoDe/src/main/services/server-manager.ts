@@ -49,6 +49,44 @@ export function resolveQuant(setting: ModelQuant, qwenRoot: string, exists: (p: 
   return exists(quantModelPath(qwenRoot, 'IQ3_XXS')) ? 'IQ3_XXS' : 'IQ2_S';
 }
 
+/** Model installed by FirstSetup (`models/installed-model.json`), read only to decide what to forward. */
+export interface InstalledModel {
+  id: string;
+  name: string;
+  alias: string | null;
+}
+
+export const INSTALLED_MODEL_FILE = path.join('models', 'installed-model.json');
+
+/** The setup manifest under qwenRoot, or null when it is absent, unreadable or not schema 1 (the legacy layout). */
+export function readInstalledModel(qwenRoot: string, read: (p: string) => string = (p) => fs.readFileSync(p, 'utf8')): InstalledModel | null {
+  try {
+    const raw: unknown = JSON.parse(read(path.join(qwenRoot, INSTALLED_MODEL_FILE)).replace(/^﻿/, ''));
+    if (!raw || typeof raw !== 'object') return null;
+    const m = raw as Record<string, unknown>;
+    if (m.schema !== 1 || typeof m.model !== 'string' || !m.model) return null;
+    const id = typeof m.id === 'string' ? m.id : '';
+    return { id, name: typeof m.name === 'string' && m.name ? m.name : id, alias: typeof m.alias === 'string' && m.alias ? m.alias : null };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * -Quant to forward to start-server.ps1. An explicit setting is always forwarded. 'auto' resolves a legacy quant only
+ * when there is no setup manifest: with one, start-server.ps1 runs the model the setup installed, and forcing a legacy
+ * quant would override the user's choice whenever an old GSQ-RCO file is still on disk.
+ */
+export function startQuant(
+  setting: ModelQuant,
+  qwenRoot: string,
+  exists: (p: string) => boolean,
+  installed: InstalledModel | null,
+): 'IQ2_S' | 'IQ3_XXS' | null {
+  if (setting === 'IQ2_S' || setting === 'IQ3_XXS') return setting;
+  return installed ? null : resolveQuant('auto', qwenRoot, exists);
+}
+
 /** powershell arguments; -Port/-Quant/-CtxSize are forwarded only to start-server.ps1 (the script declaring them). */
 export function buildStartArgs(
   scriptPath: string,
@@ -251,7 +289,7 @@ export class ServerManager {
     const port = startServerPort(script, settings.serverUrl);
     const args = buildStartArgs(scriptPath, {
       port: port !== null ? String(port) : null,
-      quant: isStartServerScript ? resolveQuant(settings.modelQuant ?? 'auto', root, fs.existsSync) : null,
+      quant: isStartServerScript ? startQuant(settings.modelQuant ?? 'auto', root, fs.existsSync, readInstalledModel(root)) : null,
       ctxSize: settings.serverCtxSize,
       isStartServerScript,
     });

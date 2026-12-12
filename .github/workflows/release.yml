@@ -38,7 +38,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = @('cuckCoDe/release/cuckCoDe.exe', 'FirstSetup/FirstSetup-QWEN4.bat')
+          $files = @('cuckCoDe/release/cuckCoDe.exe', 'FirstSetup/FirstSetup-QWEN4.bat', 'start-server.ps1')
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
             '{0}  {1}' -f $hash, (Split-Path -Leaf $f)
@@ -51,4 +51,5 @@ jobs:
           files: |
             cuckCoDe/release/cuckCoDe.exe
             FirstSetup/FirstSetup-QWEN4.bat
+            start-server.ps1
             SHA256SUMS.txt

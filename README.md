@@ -62,16 +62,33 @@ git clone https://github.com/Loverrider/cuckcode.git
 cd cuckcode
 .\setup.bat
 ```
-Or simply **double-click `setup.bat`** in the cloned folder. It automatically targets the cloned directory, installs Visual C++ runtime if missing, picks the right `llama.cpp` build for your GPU (CUDA / Vulkan / CPU), downloads and SHA256-verifies the model (`IQ3_XXS`), the engram file and the vault embedding model (~28 GB, resumable), downloads `cuckCoDe.exe` from the latest GitHub Release (or builds it locally from source if Node.js 22 is installed), starts the server on `http://127.0.0.1:8080` and opens `cuckCoDe.exe`.
+Or simply **double-click `setup.bat`** in the cloned folder. It installs into the cloned directory, installs the Visual C++ runtime if missing, picks the right `llama.cpp` build for your GPU (CUDA / Vulkan / CPU), **asks which model you want**, downloads and SHA256-verifies that model and the vault embedding model (resumable), downloads `cuckCoDe.exe` from the latest GitHub Release (or builds it locally from source if Node.js 22 is installed), starts the server (port 8080, or the first free one up to 8099) and opens `cuckCoDe.exe`.
 
 ### Option B — Standalone installer (no Git, no Node.js)
 1. Download `FirstSetup-QWEN4.bat` (and optionally `cuckCoDe.exe`) from the [latest release](https://github.com/Loverrider/cuckcode/releases/latest).
 2. Check the files against `SHA256SUMS.txt` from the same release.
 3. Double-click `FirstSetup-QWEN4.bat` and press Enter. If the download stops, run it again: it resumes automatically.
 
-Useful options for both `setup.bat` and `FirstSetup-QWEN4.bat`: `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulate). See `FirstSetup/LEGGIMI.txt` (Italian).
+Useful options for both `setup.bat` and `FirstSetup-QWEN4.bat`: `-Model <name>` (skip the question), `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-SkipHash`, `-SkipEmbed`, `-DryRun -Yes` (simulate: shows files, sizes and the manifest). See `FirstSetup/LEGGIMI.txt` (Italian) for every detail.
 
-The setup downloads the `IQ3_XXS` quant (14.47 GiB). On a PC with less than 8 GB of VRAM and less than 32 GB of RAM it picks the lighter `IQ2_S` (12.47 GiB) instead; `-Quant IQ3_XXS` or `-Quant IQ2_S` forces one. It also downloads `Qwen3-Embedding-0.6B-Q8_0.gguf` into `models\embed\` for the hybrid vault search (`-SkipEmbed` to skip it); turn the search on in the Vault panel. cuckCoDe picks `IQ3_XXS` automatically when it is present (setting `modelQuant: auto`). The generated `start-server.ps1` accepts `-Quant IQ2_S|IQ3_XXS`, `-CtxSize`, `-CacheRamMiB` (default 2048) and `-ReasoningBudget`, the same as the one in the repository.
+**Which model?** After detecting your GPU and RAM the setup prints a numbered list and marks the recommended one. Press Enter to accept it, type a number, or type any Hugging Face model. `-Yes` uses the model that is already installed, or the recommended one.
+
+| # | Id | Model | Files | For |
+|---|----|-------|-------|-----|
+| 1 | `qwen4-iq2` | IQ2_S (GSQ-RCO) | 12.47 + 10.73 GiB | little memory (under 8 GB VRAM and under 30 GB RAM) |
+| 2 | `qwen4-iq3` | IQ3_XXS (GSQ-RCO) | 14.47 + 10.73 GiB | 8 GB GPU or 32 GB RAM |
+| 3 | `qwen4-ud-iq4xs` | UD-IQ4_XS (Unsloth Dynamic) | 19.11 + 10.73 GiB | 10-12 GB GPU and 32 GB RAM |
+| 4 | `qwen4-ud-q4km` | UD-Q4_K_M (Unsloth Dynamic) | 22.04 + 10.73 GiB | 16 GB+ GPU and 32 GB RAM |
+
+`-Model` (or the text you type) accepts: a number, a catalog id, `IQ2_S` / `IQ3_XXS` / `UD-IQ4_XS` / `UD-Q4_K_M`, `owner/repo`, `owner/repo:QUANT` (for example `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q3_K_XL`), a `https://huggingface.co/owner/repo` link, or the link to one `.gguf` file. For a Hugging Face model the setup reads the repository file list and the GGUF header (only a few MiB) to learn the architecture, the maximum context and whether it has MTP, then downloads into `models\hf\<owner>__<repo>\<variant>\`. A missing second part is added automatically for Qwen4-35B-A3B and stops the setup with a clear message for any other model. `-Quant IQ2_S` / `-Quant IQ3_XXS` still work as shortcuts.
+
+**What the setup writes.** `models\installed-model.json` (the manifest: id, name, alias, files with SHA256, shards, MTP, context, port) is written only after every file is complete and verified. `start-server.ps1` reads it, so the right files and flags are used for the model you chose. In a clone, the tracked `start-server.ps1` is used as is and is never overwritten.
+
+**Already installed?** Re-running the setup repairs the installed model and never switches model by itself. It reads the `llama.cpp` build and replaces it with a clean copy (the old folder is kept as `llama.cpp.bak-<date>`) if it is not b13030; closes or asks you to close a `llama-server` that uses the folder it must replace; keeps a running server with the same model, restarts it for a different model, and picks the first free port from 8080 to 8099 if something else holds it. It fixes only a few keys of `%APPDATA%\cuckCoDe\settings.json` after backing it up (`qwenRoot`, `serverUrl`, `startScript`, `modelQuant`) and prints each change. It updates `cuckCoDe.exe` when the release is newer (the old one stays as `cuckCoDe-<version>.bak.exe`), warns if the install folder is inside OneDrive, and ends with a summary plus the size of the `models\` folders the chosen model no longer uses (it never deletes anything).
+
+**Check what will run:** `.\start-server.ps1 -ShowCommand` prints the `llama-server` command (one argument per line) and exits without starting anything. `-Model <file.gguf>` runs one specific file. Without a manifest, `start-server.ps1` behaves exactly as before (`-Quant IQ2_S|IQ3_XXS`, default `IQ2_S`). It also accepts `-CtxSize`, `-CacheRamMiB` (default 2048) and `-ReasoningBudget`.
+
+The setup also downloads `Qwen3-Embedding-0.6B-Q8_0.gguf` into `models\embed\` for the hybrid vault search (`-SkipEmbed` to skip it); turn the search on in the Vault panel.
 
 **SmartScreen:** `cuckCoDe.exe` is not code-signed, so Windows shows "Windows protected your PC". Verify the SHA256, then choose "More info", "Run anyway".
 
@@ -105,7 +122,7 @@ Use `npm.cmd` if PowerShell's ExecutionPolicy blocks `npm`. CI runs the same ste
 
 ## About the model (abliterated)
 
-The default model is `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ3_XXS`, 14.47 GiB, or `IQ2_S`, 12.47 GiB, on low-memory PCs, plus the `engram-IQ4_NL` file, 10.73 GiB). "Abliterated" means the weights were edited to remove the model's built-in refusal behavior. It will not decline requests the original model would, so it also will not warn you about risky ones. cuckCoDe's approval prompts and command filter exist partly for this reason. If you prefer a model with its original safety tuning, use an official one from https://huggingface.co/Qwen and point the launch script at it; speed and VRAM use will differ from the numbers above.
+The setup catalog uses `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ3_XXS`, 14.47 GiB, or `IQ2_S`, 12.47 GiB, plus the `engram-IQ4_NL` file, 10.73 GiB) and `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-IQ4_XS`, `UD-Q4_K_M`); the recommended one depends on your GPU and RAM. "Abliterated" means the weights were edited to remove the model's built-in refusal behavior. It will not decline requests the original model would, so it also will not warn you about risky ones. cuckCoDe's approval prompts and command filter exist partly for this reason. If you prefer a model with its original safety tuning, use an official one from https://huggingface.co/Qwen and point the launch script at it; speed and VRAM use will differ from the numbers above.
 
 ## Security
 

@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { streamChat } from '../src/main/agent/llm-client';
-import { buildStartArgs, resolveQuant, ServerManager } from '../src/main/services/server-manager';
+import { buildStartArgs, readInstalledModel, resolveQuant, ServerManager, startQuant } from '../src/main/services/server-manager';
 import type { Settings } from '../src/shared/types';
 import { startScriptedMock, type ScriptedMock } from './helpers/scripted-mock';
 
@@ -49,6 +49,32 @@ describe('resolveQuant', () => {
   it('explicit values are returned as-is', () => {
     expect(resolveQuant('IQ2_S', 'C:\\Qwen', () => true)).toBe('IQ2_S');
     expect(resolveQuant('IQ3_XXS', 'C:\\Qwen', () => false)).toBe('IQ3_XXS');
+  });
+});
+
+describe('installed model (setup manifest)', () => {
+  const manifest = JSON.stringify({ schema: 1, id: 'qwen4-ud-iq4xs', name: 'UD IQ4_XS', alias: 'qwen4-35b-a3b-abliterated', model: 'models\\UD-IQ4_XS\\a.gguf' });
+  it('reads schema-1 manifests, BOM included, and rejects anything else', () => {
+    const seen: string[] = [];
+    expect(readInstalledModel('C:\\Qwen', (p) => (seen.push(p), '\uFEFF' + manifest))).toEqual({
+      id: 'qwen4-ud-iq4xs', name: 'UD IQ4_XS', alias: 'qwen4-35b-a3b-abliterated',
+    });
+    expect(seen[0]).toMatch(/models[\\/]installed-model\.json$/);
+    expect(readInstalledModel('C:\\Qwen', () => '{not json')).toBeNull();
+    expect(readInstalledModel('C:\\Qwen', () => JSON.stringify({ schema: 2, model: 'x.gguf' }))).toBeNull();
+    expect(readInstalledModel('C:\\Qwen', () => JSON.stringify({ schema: 1 }))).toBeNull();
+    expect(readInstalledModel('C:\\Qwen', () => { throw new Error('ENOENT'); })).toBeNull();
+  });
+  it('auto forwards no -Quant when the setup installed a model, even if a legacy gguf is still on disk', () => {
+    const installed = { id: 'qwen4-ud-iq4xs', name: 'UD IQ4_XS', alias: null };
+    expect(startQuant('auto', 'C:\\Qwen', () => true, installed)).toBeNull();
+    expect(startQuant('auto', 'C:\\Qwen', () => true, null)).toBe('IQ3_XXS');
+    expect(startQuant('auto', 'C:\\Qwen', () => false, null)).toBe('IQ2_S');
+  });
+  it('an explicit quant is always forwarded', () => {
+    const installed = { id: 'x', name: 'x', alias: null };
+    expect(startQuant('IQ2_S', 'C:\\Qwen', () => false, installed)).toBe('IQ2_S');
+    expect(startQuant('IQ3_XXS', 'C:\\Qwen', () => false, null)).toBe('IQ3_XXS');
   });
 });
 

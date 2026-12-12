@@ -59,8 +59,10 @@ compactThreshold:0.72, commandTimeoutSec:120, diffView:'split', sidebarVisible:t
   e avviato da < 10 min); processo gestito terminato con codice ≠ 0 → `error` con `lastError` dall'ultima riga log.
 - Quando passa a `online`: `GET /props` → `nCtx` = `default_generation_settings.n_ctx ?? n_ctx`, `model` = `model_alias ?? model_path basename`.
 - `start()`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <qwenRoot>\start-server.ps1 [-Port N] [-Quant IQ2_S|IQ3_XXS] [-CtxSize N]`
-  (i tre parametri solo per `start-server.ps1`; `-Quant` da `resolveQuant(settings.modelQuant)`: `auto` → IQ3_XXS se il gguf
-  esiste in `models/GSQ-RCO-IQ3_XXS/`, altrimenti IQ2_S; `-CtxSize` = `settings.serverCtxSize`), `cwd=qwenRoot`,
+  (i tre parametri solo per `start-server.ps1`; `-Quant` da `startQuant(settings.modelQuant)`: un valore esplicito passa sempre;
+  `auto` con il manifest del setup (`models/installed-model.json`, schema 1, letto da `readInstalledModel`) non passa nulla e lo
+  script avvia il modello installato; `auto` senza manifest → IQ3_XXS se il gguf esiste in `models/GSQ-RCO-IQ3_XXS/`, altrimenti
+  IQ2_S; `-CtxSize` = `settings.serverCtxSize`), `cwd=qwenRoot`,
   `windowsHide:true`, stdout+stderr → ring buffer 3000 righe, push `server:log` a batch (≤ ogni 150 ms). Se il server
   risulta già online non avvia nulla.
 - `stop()`: processo gestito → `taskkill /PID <pid> /T /F`. Non gestito → trova il PID in ascolto sulla porta

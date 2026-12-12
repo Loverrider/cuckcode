@@ -5,47 +5,118 @@
 - **Se hai scaricato solo il file singolo dalla Release:**
   1. Copia `FirstSetup-QWEN4.bat` sul PC nuovo (se hai gia scaricato `cuckCoDe.exe`, mettilo nella stessa cartella oppure lascialo in `Downloads`).
   2. Fai **doppio click su `FirstSetup-QWEN4.bat`** e premi **INVIO**.
-- Attendi il download automatico (~28 GB totali, serve almeno ~30 GB liberi su disco).
+- Attendi il download automatico (da ~23 a ~35 GB a seconda del modello scelto, serve spazio libero sul disco: il setup controlla prima di scaricare).
   - Se la connessione cade, rilancia `setup.bat` o `FirstSetup-QWEN4.bat`: **riprende esattamente dal punto in cui si era fermato**.
-- A fine setup il server AI si avvia da solo e apre **cuckCoDe.exe** pronto all'uso (se la release non e' scaricabile e hai clonato il repo con Node.js installato, compila `cuckCoDe.exe` automaticamente dai sorgenti).
+- A fine setup il server AI si avvia da solo e apre **cuckCoDe.exe** pronto all'uso (se la release non e' scaricabile e hai clonato il repo con Node.js 22 o piu recente installato, compila `cuckCoDe.exe` automaticamente dai sorgenti).
+
+## Quale modello vuoi installare?
+Il setup te lo chiede per nome, dopo aver guardato la tua scheda video e la RAM. Premi INVIO per il modello **[CONSIGLIATO]**.
+
+| N. | Id | Modello | File | Per chi |
+|----|----|---------|------|---------|
+| 1 | `qwen4-iq2` | Qwen4-35B-A3B abliterated IQ2_S (GSQ-RCO) | 12,47 + 10,73 GiB | poca memoria (meno di 8 GB di VRAM e meno di 30 GB di RAM) |
+| 2 | `qwen4-iq3` | Qwen4-35B-A3B abliterated IQ3_XXS (GSQ-RCO) | 14,47 + 10,73 GiB | GPU da 8 GB o PC con 32 GB di RAM |
+| 3 | `qwen4-ud-iq4xs` | Qwen4-35B-A3B abliterated UD-IQ4_XS (Unsloth Dynamic) | 19,11 + 10,73 GiB | GPU da 10-12 GB e 32 GB di RAM |
+| 4 | `qwen4-ud-q4km` | Qwen4-35B-A3B abliterated UD-Q4_K_M (Unsloth Dynamic) | 22,04 + 10,73 GiB | GPU da 16 GB o piu e 32 GB di RAM |
+
+Il consigliato dipende dall'hardware: VRAM >= 15000 MiB e RAM >= 30 GB -> `qwen4-ud-q4km`; VRAM >= 10000 MiB e RAM >= 30 GB -> `qwen4-ud-iq4xs`;
+VRAM >= 7500 MiB oppure RAM >= 30 GB -> `qwen4-iq3`; altrimenti `qwen4-iq2`.
+
+Al posto del numero puoi scrivere un testo. Il setup capisce:
+- un id del catalogo (`qwen4-iq3`) o una quantizzazione nota: `IQ2_S`, `IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_M` (maiuscole o minuscole);
+- un modello di Hugging Face: `utente/repo` oppure `utente/repo:QUANT` (per esempio `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q3_K_XL`);
+- il link di un repo (`https://huggingface.co/utente/repo`) o di un file `.gguf` (`.../resolve/main/cartella/file.gguf`).
+
+Se scrivi un testo non valido, il setup lo spiega e ti rifa' la domanda: non si ferma per un errore di battitura.
+Senza `:QUANT` il setup elenca le varianti del repo con le dimensioni e propone la piu grande che entra nella tua memoria
+(VRAM + RAM - 6 GiB). Se `QUANT` corrisponde a piu varianti, te le elenca e te ne fa scegliere una.
+Con `-Yes` non chiede nulla: usa il modello gia installato, oppure il consigliato.
+
+Per i modelli di Hugging Face il setup:
+- legge l'elenco file dal sito (nessun file viene scaricato prima che tu abbia scelto);
+- ignora `mmproj`, `imatrix` e i file `mtp-*`;
+- legge i primi MiB del file `.gguf` per capire architettura, contesto massimo e se ha MTP;
+- se il modello e' diviso in piu parti e nel repo ne manca una: per Qwen4-35B-A3B aggiunge da solo la seconda parte (Engram di unsloth), per gli altri si ferma con un messaggio chiaro prima di scaricare;
+- se l'architettura non e' Qwen4 avvisa che con cuckCoDe funziona ma non e' verificato;
+- salva tutto in `models\hf\<utente>__<repo>\<variante>\`.
 
 ## Cosa fa in automatico
 - Controlla/installa **Microsoft Visual C++ Redistributable x64** se manca su Windows.
-- Rileva la scheda video (NVIDIA -> **CUDA 12.4**, AMD/Intel -> **Vulkan**, altrimenti **CPU**) e scarica `llama.cpp b13030`.
-- Scarica e verifica:
-  - `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf` (14,47 GiB; `IQ2_S` da 12,47 GiB sui PC con poca memoria)
-  - `Qwen4-35B-A3B-engram-IQ4_NL.gguf` (10,73 GiB, letto via `mmap` + `lazy-mode` da SSD)
-  - `Qwen3-Embedding-0.6B-Q8_0.gguf` (0,60 GiB, in `models\embed\`, per la ricerca ibrida nel vault)
-- Genera tutti i file richiesti da `cuckCoDe.exe`:
-  - `start-server.ps1` (ottimizzato automaticamente per la VRAM/CPU del PC)
-  - `start-server.cmd`
-  - `start-cuckCoDe.cmd`
-  - `workspace\` + configurazione iniziale in `%APPDATA%\cuckCoDe\settings.json` (solo se non esiste gia)
-- Se `cuckCoDe.exe` non e' presente in locale, prova a scaricarlo da `https://github.com/Loverrider/cuckcode/releases/latest/download/cuckCoDe.exe`
-  (verificandolo con `SHA256SUMS.txt` se presente). Se la release non esiste ancora (404) il setup continua normalmente.
-- Le impostazioni iniziali usano `settingsVersion: 2`; il contesto-vault e' opzionale (opt-in) e non viene attivato dal setup.
-- Avvia il server AI locale (`http://127.0.0.1:8080`), aspetta che risponda `/health = ok` e apre `cuckCoDe.exe`.
+- Rileva la scheda video (NVIDIA -> **CUDA 12.4**, AMD/Intel -> **Vulkan**, altrimenti **CPU**) e installa `llama.cpp b13030`.
+- Scarica e verifica (SHA256) i file del modello scelto + `Qwen3-Embedding-0.6B-Q8_0.gguf` (0,60 GiB, in `models\embed\`, per la ricerca ibrida nel vault).
+  Gli hash gia verificati restano in `models\.verified.json`: se il file non cambia non vengono ricalcolati.
+  Se un hash non torna, il file diventa `<nome>.corrupt`, viene riscaricato da zero una volta; se e' ancora sbagliato il setup si ferma.
+- Scrive il **manifest** `models\installed-model.json` (vedi sotto), solo quando tutti i file sono completi e verificati.
+- Prepara gli script e le impostazioni:
+  - `start-server.ps1`: se installi nella cartella del repo resta quello del repo (non viene mai sovrascritto); se il `.bat` sta in `<repo>\FirstSetup\` lo copia da li;
+    altrimenti lo scarica dall'ultima release e lo verifica con `SHA256SUMS.txt`. Se ne esiste gia uno diverso, lo salva come `start-server.ps1.bak-<data-ora>`.
+  - `start-server.cmd` (solo se manca) e `start-cuckCoDe.cmd` (con la porta scelta)
+  - `workspace\` + `%APPDATA%\cuckCoDe\settings.json` (vedi "Se hai gia qualcosa installato")
+- Se `cuckCoDe.exe` non e' presente, prova a scaricarlo da `https://github.com/Loverrider/cuckcode/releases/latest/download/cuckCoDe.exe`
+  (verificandolo con `SHA256SUMS.txt`). Se la release non esiste ancora il setup continua normalmente.
+- Avvia il server AI locale, aspetta che risponda `/health = ok` e apre `cuckCoDe.exe`.
+- Alla fine stampa un riepilogo: cosa e' stato mantenuto, aggiornato o installato, e quali cartelle in `models\` non servono piu al modello scelto
+  (con la loro dimensione: **non cancella niente**, puoi farlo tu per liberare spazio).
 
-## Scelta del modello e hardware consigliato
-Lo script scarica `IQ3_XXS` (~14,5 GiB, MoE 35B con ~3B parametri attivi) + Engram `IQ4_NL`, e adatta contesto e offload alla VRAM.
-Solo se il PC ha meno di 8 GB di VRAM E meno di 32 GB di RAM scarica invece `IQ2_S` (~12,5 GiB), piu leggero:
+## Se hai gia qualcosa installato
+Il setup non rovina quello che c'e' e non cambia modello da solo.
+- **Modello**: se esiste `models\installed-model.json` e non scrivi `-Model`, il modello proposto e' quello gia installato: rilanciare il setup lo ripara.
+  Vale anche per un'installazione fatta con il setup precedente (senza manifest): se trova `models\GSQ-RCO-IQ3_XXS` o `models\GSQ-RCO-IQ2_S`, ripara quella.
+- **llama.cpp**: legge la versione da `llama-server.exe --version`. Se non e' la build 13030, se mancano le librerie del tuo backend o se la versione
+  non si legge, ti chiede se spostare la cartella in `llama.cpp.bak-<data-ora>` e installare una copia pulita (INVIO = si, N = tienila;
+  con `-Yes` la sostituisce). Mai file di versioni diverse mescolati; anche una build piu recente viene segnalata, perche' non e' verificata.
+  Se un `llama-server` sta usando quella cartella, ti chiede di chiuderlo (INVIO quando l'hai chiuso, `S` = lo chiude il setup, `N` = lascialo acceso);
+  con `-Yes` lo chiude lui. Il setup chiude solo `llama-server`, mai altri programmi.
+- **Porta**: si parte dalla 8080. Se li c'e' gia il nostro server con lo stesso modello lo riusa; con un altro modello lo riavvia (stessa regola di chiusura).
+  Se la porta e' occupata da un altro programma usa la prima libera tra 8081 e 8099. La porta scelta finisce nel manifest, in `start-cuckCoDe.cmd` e nelle impostazioni.
+- **Impostazioni di cuckCoDe** (`%APPDATA%\cuckCoDe\settings.json`):
+  - se mancano, le crea;
+  - se non sono un JSON valido, le salva come `settings.json.bak-<data-ora>` e ne crea di nuove;
+  - se sono valide, ne fa una copia di sicurezza e cambia solo `qwenRoot` (se diversa), `serverUrl` (se la porta e' diversa),
+    `startScript` (se il file non c'e') e `modelQuant` (diventa `auto` se era `IQ2_S`/`IQ3_XXS` ma il modello scelto non e' quello).
+    Stampa ogni cambio come `chiave: vecchio -> nuovo`. Tutte le altre chiavi restano uguali.
+  - Se `cuckCoDe.exe` e' aperto, chiudilo e riaprilo per vedere le modifiche.
+- **cuckCoDe.exe**: se e' piu vecchio dell'ultima release la scarica in `_tmp`, la verifica con `SHA256SUMS.txt`, tiene il vecchio come
+  `cuckCoDe-<versione>.bak.exe` e sostituisce. Se e' aperto non lo sostituisce e avvisa. Se GitHub non risponde tiene quello che hai.
+- **OneDrive**: se la cartella e' dentro OneDrive il setup avvisa (30 GB di modelli in una cartella sincronizzata sono una cattiva idea)
+  e, in modo interattivo, propone `C:\QWEN4`.
+- **Setup doppio**: `_tmp\setup.lock` impedisce di avviare due setup insieme sulla stessa cartella.
+
+## Il manifest models\installed-model.json
+Lo scrive il setup e lo legge `start-server.ps1`. Contiene: `id`, `name`, `alias`, `source`, `arch`, `model` (percorso della parte 1),
+`shards` (file esterni passati con `--ple`), `mtp`, `contextLength`, `recommended` (`ctxSize` e `threads` per questo PC),
+`files` (percorso, dimensione, SHA256), `port`, `installedAt`, `setupVersion`. I percorsi sono relativi alla cartella di installazione.
+
+## start-server.ps1
+Quale modello parte, in ordine:
+1. `-Model <file.gguf>`: quel file (se e' il modello del manifest usa le sue impostazioni).
+2. `-Quant IQ2_S|IQ3_XXS` dato a mano e file storico presente (`models\GSQ-RCO-<Quant>\...`): comportamento di sempre.
+3. `models\installed-model.json`: modello, `--ple` per ogni shard, MTP solo se il modello ce l'ha, `--alias` dal manifest, thread e contesto consigliati
+   (se non li indichi tu; il contesto non supera quello del modello).
+4. Altrimenti il comportamento storico (`-Quant`, default `IQ2_S`).
+
+Gli altri parametri restano: `-Port`, `-CtxSize`, `-Threads`, `-NCpuMoe`, `-ReasoningBudget`, `-CacheRamMiB` (default 2048), `-HighPrecisionKv`, `-NoMtp`.
+Novita:
+- `.\start-server.ps1 -ShowCommand` stampa il comando (prima riga `llama-server.exe`, poi un argomento per riga) e termina senza avviare nulla.
+  Funziona anche se `llama-server.exe` non c'e'. Utile per controllare cosa verrebbe eseguito.
+- Errori chiari: manifest non valido (con il nome del file), modello o shard mancante ("rilancia `setup.bat`").
+
+## Opzioni avanzate (da terminale, facoltative)
+- `FirstSetup-QWEN4.bat -Yes` -> nessuna domanda interattiva (usa il modello installato o il consigliato)
+- `FirstSetup-QWEN4.bat -Model qwen4-ud-iq4xs` (o `-Model utente/repo:QUANT`, o un link) -> sceglie il modello senza domande
+- `FirstSetup-QWEN4.bat -Quant IQ2_S` (oppure `-Quant IQ3_XXS`) -> scorciatoia di compatibilita' per `-Model qwen4-iq2` / `-Model qwen4-iq3`
+- `FirstSetup-QWEN4.bat -InstallDir "D:\AI\QWEN4"` -> forza la cartella di destinazione
+- `FirstSetup-QWEN4.bat -SkipHash` -> salta la verifica SHA256 dei modelli, che di default e' ATTIVA (`-VerifyHash` e' ancora accettato ma non serve piu)
+- `FirstSetup-QWEN4.bat -SkipEmbed` -> non scarica il modello di embedding del vault
+- `FirstSetup-QWEN4.bat -SkipDownloads` -> non scarica niente (il manifest viene scritto solo se i file ci sono tutti)
+- `FirstSetup-QWEN4.bat -DryRun -Yes` -> simulazione: mostra file, dimensioni e manifest senza scaricare ne scrivere nulla
+
+## Hardware e contesto
+Il contesto e l'offload dei layer MoE si adattano alla VRAM rilevata:
 - 8 GB VRAM: contesto 32768, parte dei layer MoE in RAM/CPU (funziona, piu lento).
 - 12 GB VRAM (NVIDIA/CUDA): contesto 65536, quasi tutti i layer MoE in VRAM.
 - 16+ GB VRAM (NVIDIA/CUDA): contesto 65536, massima velocita.
 - Meno di 8 GB o senza GPU: contesto 16384, inferenza su CPU (lenta); consigliati 32 GB di RAM.
+Il contesto del manifest non supera mai il contesto massimo del modello.
 
-## Opzioni avanzate (da terminale, facoltative)
-- `FirstSetup-QWEN4.bat -Yes` -> nessuna domanda interattiva
-- `FirstSetup-QWEN4.bat -InstallDir "D:\AI\QWEN4"` -> forza la cartella di destinazione
-- `FirstSetup-QWEN4.bat -SkipHash` -> salta la verifica SHA256 dei modelli, che di default e' ATTIVA
-  (hash ufficiale Hugging Face: `e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38`; `-VerifyHash` e' ancora accettato ma non serve piu)
-- `FirstSetup-QWEN4.bat -Quant IQ2_S` (oppure `-Quant IQ3_XXS`) -> forza la quantizzazione da scaricare
-- `FirstSetup-QWEN4.bat -SkipEmbed` -> non scarica il modello di embedding del vault
-- `FirstSetup-QWEN4.bat -DryRun -Yes` -> simulazione senza scaricare ne scrivere nulla
-
-## start-server.ps1 generato e modelli facoltativi
-- Lo `start-server.ps1` creato dal setup accetta gli stessi parametri usati da cuckCoDe.exe:
-  `-Port`, `-CtxSize`, `-Quant IQ2_S|IQ3_XXS`, `-CacheRamMiB` (default 2048, cache dei prompt in RAM), `-ReasoningBudget`, `-NCpuMoe`, `-NoMtp`.
-- cuckCoDe usa `IQ3_XXS` in automatico quando e' presente (`modelQuant: auto`); se la quantizzazione richiesta
-  manca, il server usa l'altra con un avviso.
-- Ricerca ibrida nel vault: il modello di embedding e' gia scaricato in `models\embed\`; attivala dal pannello Vault.
+Ricerca ibrida nel vault: il modello di embedding e' gia scaricato in `models\embed\`; attivala dal pannello Vault.

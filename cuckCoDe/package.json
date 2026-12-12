@@ -1,7 +1,7 @@
 {
   "name": "cuckcode",
   "productName": "cuckCoDe",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Ambiente di coding AI locale per Qwen4-35B-A3B (llama.cpp)",
   "main": "dist/main/main.cjs",
   "author": "Loverrider",
