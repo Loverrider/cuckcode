@@ -36,7 +36,7 @@ flowchart LR
 | Funzione | Cosa fa |
 |---|---|
 | Loop agente | Ciclo con tool per file, ricerca, git e comandi; scritture e comandi richiedono approvazione, salvo auto-approvazione attiva. |
-| `/goal` | Modalità autonoma lunga: piano, checklist, implementazione, test, poi auto-audit obbligatorio prima di fermarsi. |
+| `/goal` | Modalità autonoma lunga: piano, checklist, implementazione, test, poi auto-audit obbligatorio prima di fermarsi. Ogni richiesta di lavoro (modifica, crea, correggi, implementa...) parte da sola come `/goal` (deterministico, nessuna chiamata extra al modello); domande e `/ask`, `/plan`, `/review` restano risposte normali. `/approve` esegue il piano approvato come goal; `continua` riprende un goal non finito. |
 | Git worktree | Crea, cambia e rimuove branch `git worktree` (`cuck/<nome>`) dalla UI per isolare il lavoro dell'agente. |
 | Vault Brain | Indicizza un vault Markdown in stile Obsidian (BM25 più grafo dei link, ricerca ibrida opzionale con embedding locali) e inietta nel prompt una piccola quantità di note rilevanti, con budget. Le note manuali non vengono mai modificate: memoria, hub di progetto (con i comandi che hanno verificato ogni progetto), piani, report dei goal, fix e decisioni verificate sono scritti come note collegate solo in `_cuckCoDe/`, con un livello di fiducia (utente / verificato / modello), e le modifiche fatte in Obsidian vengono rilette. |
 | Memoria a lungo termine | Salva automaticamente fix verificati (`FAIL → edit → PASS`), vincoli utente e riepiloghi cross-chat (`memory_search`, `memory_read_chat`), più Working Memory di sessione e checklist `update_todo` resiliente con ripresa `"continua"`. |
@@ -70,6 +70,8 @@ Oppure fai semplicemente **doppio click su `setup.bat`** nella cartella clonata.
 3. Doppio click su `FirstSetup-QWEN4.bat` e premi Invio. Se il download si interrompe, rilancialo: riprende automaticamente.
 
 Opzioni utili per `setup.bat` e `FirstSetup-QWEN4.bat`: `-Yes` (nessuna domanda), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulazione). Vedi `FirstSetup/LEGGIMI.txt`.
+
+Extra facoltativi (non scaricati dal setup): metti la quantizzazione `IQ3_XXS` in `models\GSQ-RCO-IQ3_XXS\` e cuckCoDe la usa da solo (impostazione `modelQuant: auto`; se il file manca torna a `IQ2_S`); metti un modello di embedding come `Qwen3-Embedding-0.6B-Q8_0.gguf` in `models\embed\` per attivare la ricerca ibrida nel vault. Lo `start-server.ps1` generato accetta `-Quant IQ2_S|IQ3_XXS`, `-CtxSize`, `-CacheRamMiB` (default 2048) e `-ReasoningBudget`, come quello del repository.
 
 **SmartScreen:** `cuckCoDe.exe` non è firmato digitalmente, quindi Windows mostra "Windows ha protetto il PC". Verifica lo SHA256, poi scegli "Ulteriori informazioni", "Esegui comunque".
 

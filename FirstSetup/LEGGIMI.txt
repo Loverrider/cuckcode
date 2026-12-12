@@ -38,3 +38,11 @@ Lo script scarica sempre `IQ2_S` (~12,5 GiB, MoE 35B con ~3B parametri attivi) +
 - `FirstSetup-QWEN4.bat -SkipHash` -> salta la verifica SHA256 del modello (12,47 GiB), che di default e' ATTIVA
   (hash ufficiale Hugging Face: `e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38`; `-VerifyHash` e' ancora accettato ma non serve piu)
 - `FirstSetup-QWEN4.bat -DryRun -Yes` -> simulazione senza scaricare ne scrivere nulla
+
+## start-server.ps1 generato e modelli facoltativi
+- Lo `start-server.ps1` creato dal setup accetta gli stessi parametri usati da cuckCoDe.exe:
+  `-Port`, `-CtxSize`, `-Quant IQ2_S|IQ3_XXS`, `-CacheRamMiB` (default 2048, cache dei prompt in RAM), `-ReasoningBudget`, `-NCpuMoe`, `-NoMtp`.
+- `IQ3_XXS` (~14,5 GiB, qualita piu alta) NON viene scaricato: se metti il file in `models\GSQ-RCO-IQ3_XXS\`
+  cuckCoDe lo usa in automatico (`modelQuant: auto`); se manca, il server torna a `IQ2_S` con un avviso.
+- Ricerca ibrida nel vault (facoltativa): metti un modello di embedding (es. `Qwen3-Embedding-0.6B-Q8_0.gguf`)
+  in `models\embed\` e attivala dal pannello Vault.

@@ -556,15 +556,28 @@ param(
   [int]`$CtxSize = $ctxSize,
   [int]`$Threads = $threads,
   [int]`$NCpuMoe = -1,
+  [int]`$ReasoningBudget = -1,
+  [string]`$ReasoningBudgetMessage = "I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.",
+  [ValidateSet('IQ2_S', 'IQ3_XXS')]
+  [string]`$Quant = 'IQ2_S',
+  [int]`$CacheRamMiB = 2048,
   [switch]`$NoMtp
 )
 
+# Parametri allineati a start-server.ps1 del repository: cuckCoDe passa -Port/-Quant/-CtxSize.
 `$ErrorActionPreference = "Stop"
 `$Root = Split-Path -Parent `$MyInvocation.MyCommand.Path
 `$ServerExe = Join-Path `$Root "llama.cpp\llama-server.exe"
-`$ModelDir = Join-Path `$Root "$MODEL_SUBDIR"
-`$ModelPath = Join-Path `$ModelDir "$MODEL_FILE_NAME"
-`$PlePath = Join-Path `$ModelDir "$ENGRAM_FILE_NAME"
+`$PlePath = Join-Path (Join-Path `$Root "$MODEL_SUBDIR") "$ENGRAM_FILE_NAME"
+function Get-QuantModelPath([string]`$q) {
+  Join-Path `$Root ("models\GSQ-RCO-" + `$q + "\Qwen4-35B-A3B-GSQ-RCO-" + `$q + "-abliterated-00001-of-00002.gguf")
+}
+`$ModelPath = Get-QuantModelPath `$Quant
+if (`$Quant -ne 'IQ2_S' -and -not (Test-Path -LiteralPath `$ModelPath)) {
+  Write-Warning "Modello `$Quant non presente (`$ModelPath): uso IQ2_S scaricato dal setup."
+  `$Quant = 'IQ2_S'
+  `$ModelPath = Get-QuantModelPath `$Quant
+}
 
 if (-not (Test-Path -LiteralPath `$ServerExe)) {
   Write-Error "llama-server.exe non trovato in: `$ServerExe"
@@ -577,12 +590,12 @@ if (-not (Test-Path -LiteralPath `$PlePath)) {
 }
 
 Write-Host "==============================================================" -ForegroundColor Cyan
-Write-Host "  QWEN4-35B-A3B Abliterated (GSQ-RCO IQ2_S) - Server Locale" -ForegroundColor Cyan
+Write-Host "  QWEN4-35B-A3B Abliterated (GSQ-RCO `$Quant) - Server Locale" -ForegroundColor Cyan
 Write-Host "==============================================================" -ForegroundColor Cyan
 Write-Host "  Modello:  `$ModelPath"
 Write-Host "  Engram:   `$PlePath (SSD mmap + lazy-mode on)"
 Write-Host "  API/UI:   http://127.0.0.1:`$Port"
-Write-Host "  Context:  `$CtxSize | Threads: `$Threads | MTP: `$(-not `$NoMtp)"
+Write-Host "  Context:  `$CtxSize | Threads: `$Threads | MTP: `$(-not `$NoMtp) | Cache RAM: `$CacheRamMiB MiB"
 Write-Host "==============================================================" -ForegroundColor Cyan
 
 `$argsList = @(
@@ -601,8 +614,15 @@ Write-Host "==============================================================" -For
   "-t", "`$Threads",
   "-b", "2048",
   "-ub", "512",
-  "--jinja"
+  "--jinja",
+  "--reasoning-budget", "`$ReasoningBudget",
+  "--cache-ram", "`$CacheRamMiB"
 )
+
+# Il messaggio serve anche con budget per-request (-1): llama-server lo inietta quando scade il budget della richiesta.
+if (`$ReasoningBudget -ne 0 -and -not [string]::IsNullOrWhiteSpace(`$ReasoningBudgetMessage)) {
+  `$argsList += @("--reasoning-budget-message", `$ReasoningBudgetMessage)
+}
 
 if (`$NCpuMoe -ge 0) {
   `$argsList += @("-ngl", "99", "--fit", "off", "-ot", "per_layer_token_embd=CPU", "--n-cpu-moe", "`$NCpuMoe")

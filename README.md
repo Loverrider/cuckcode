@@ -71,6 +71,8 @@ Or simply **double-click `setup.bat`** in the cloned folder. It automatically ta
 
 Useful options for both `setup.bat` and `FirstSetup-QWEN4.bat`: `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulate). See `FirstSetup/LEGGIMI.txt` (Italian).
 
+Optional extras (not downloaded by the setup): put the `IQ3_XXS` quant in `models\GSQ-RCO-IQ3_XXS\` and cuckCoDe uses it automatically (setting `modelQuant: auto`; it falls back to `IQ2_S` when the file is missing); put an embedding model such as `Qwen3-Embedding-0.6B-Q8_0.gguf` in `models\embed\` to enable the hybrid vault search. The generated `start-server.ps1` accepts `-Quant IQ2_S|IQ3_XXS`, `-CtxSize`, `-CacheRamMiB` (default 2048) and `-ReasoningBudget`, the same as the one in the repository.
+
 **SmartScreen:** `cuckCoDe.exe` is not code-signed, so Windows shows "Windows protected your PC". Verify the SHA256, then choose "More info", "Run anyway".
 
 ## Quick start (manual build from source)
