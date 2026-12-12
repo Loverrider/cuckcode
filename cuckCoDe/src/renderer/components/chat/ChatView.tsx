@@ -203,6 +203,7 @@ function EmptyChat() {
           <dd>Attiva · documentazione ufficiale e fonti live</dd>
         </div>
       </dl>
+      <p className="chat-empty-hint">I compiti partono come /goal; per una risposta semplice usa /ask.</p>
       <p className="chat-empty-hint">Comandi singoli, utilizzabili ovunque nel messaggio (digita / per i comandi o [[ per una nota):</p>
       <dl className="cmd-list">
         {cmds.map((c) => (

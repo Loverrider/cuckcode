@@ -46,7 +46,7 @@ Nessuna dipendenza runtime: tutto è in devDependencies e viene bundlato (render
 ### 2.2 Settings (`settings-store`)
 JSON in `app.getPath('userData')/settings.json`, default:
 `theme:'system', qwenRoot:'', serverUrl:'http://127.0.0.1:8080', startScript:'start-server.ps1', recentWorkspaces:[],
-lastWorkspace:null, thinkDefault:'auto', goalMaxCycles:0, goalUseWorktree:false, goalAutoApprove:true,
+lastWorkspace:null, thinkDefault:'auto', goalMaxCycles:0, goalUseWorktree:false, goalAutoApprove:true, autoGoal:true,
 compactThreshold:0.72, commandTimeoutSec:120, diffView:'split', sidebarVisible:true, rightPanelWidth:480`.
 `serverUrl` accettato solo se host ∈ {127.0.0.1, localhost, [::1]} (altrimenti Error). Valori numerici clampati.
 
@@ -211,8 +211,9 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
     sezione del system prompt (ciclo, fase), altrimenti l'ultima richiesta reale dell'utente integrale da `ui` (testa+coda con marcatore
     se > 1500 car.); (b) istruzione del turno in corso (testo del turno senza obiettivo ripetuto né checklist, ≤ 1000 car.); (c) checklist
     completa con id e stato (se troppo lunga: tutte le voci non completate + conteggio delle completate); (d) file modificati con +/-;
-    (e) ultima verifica (comando, PASS/FAIL/TIMEOUT, ultime righe) + `Modifiche dopo l’ultima verifica: sì (file)/no` (contatore di
-    modifiche `editSeq` confrontato con quello del comando); (f) tentativi falliti con conteggi (working memory); (g) file letti (solo
+    (e) ultima verifica (comando, PASS/FAIL/TIMEOUT, ultime righe) + `Modifiche dopo l’ultima verifica: sì (file)/no/sconosciuto` (contatore di
+    modifiche `editSeq` confrontato con quello del comando; a chat riaperta ultima verifica e ordine delle modifiche sono ricostruiti dalle card tool
+    salvate, e se una modifica non ha una posizione nota si scrive `sconosciuto`, mai `no`); (f) tentativi falliti con conteggi (working memory); (g) file letti (solo
     nomi, dal log UI); (h) ultima nota dell'assistente marcata «non verificata»; (i) registro cumulativo dei turni archiviati (ultimi 10 +
     «altri N turni in <path>»; senza archivio e con compattazioni dice che il contesto più vecchio è stato riassunto/scartato senza copia);
     (j) regola fissa: non ricostruire a memoria, rileggere con `read_file`/`vault_read`, dire se non si trova.
@@ -240,9 +241,18 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
     non contiene COMPLETE → torna `working` (l'audit andrà rifatto).
   - altrimenti invia "Continua verso l'obiettivo… (checklist corrente) … quando tutto è verificato termina con `<!-- GOAL_COMPLETE -->`".
   - stop utente → `stopped`; cicli esauriti → `max_cycles`. Il marker non va mostrato all'utente (rimuoverlo dal testo UI).
+- **Goal per ogni compito** (`intent.ts`, `settings.autoGoal`, default on, nessun toggle in UI): un messaggio senza slash in modalità code viene
+  classificato in modo deterministico (nessuna chiamata LLM, `classifyUserMessage`: verbi d'azione IT/EN con parola intera, senza accenti,
+  codice/citazioni/percorsi ignorati; una domanda "come/perché/cos'è…?" o "spiegami/dimmi…" senza verbo d'azione resta `question`, "puoi/potresti +
+  verbo" è `work`). `work` → parte come `/goal <messaggio>` (senza scadenza) con l'avviso «Avviato come /goal (compito rilevato)…»; `question` →
+  turno singolo normale. Un messaggio inviato mentre un goal gira resta in coda e non avvia un altro goal. «continua» dopo un goal non finito
+  (qualsiasi fase finale tranne `done`) lo riprende con lo stesso testo e la stessa checklist. `/ask /plan /review /debug /grill-me /no-question /code
+  /remember /init /compact /status /report /clear /stop` non cambiano; con `autoGoal=false` tutto resta come prima.
 - **/plan <task>**: mode=plan (sola lettura), al termine `lastPlan` = ultima risposta, `planReady=true`; con un vault scrivibile il piano è
   salvato anche come nota `_cuckCoDe/Plans/<data>-<slug>.md` (`planNotePath`/`planNoteHash` nello stato e nella chat, §6.12).
-  **/approve** (o `approvePlan()`): mode=code, invia "Esegui il piano approvato…" con il piano nel system prompt. Se la nota esiste e l'utente
+  **/approve** (o `approvePlan()`): esegue il piano come **goal** (testo «Esegui il piano approvato (nota [[…|piano]]): <piano>», audit Fresh-Eyes e
+  report inclusi); la nota passa a `stato: eseguito` se il goal finisce `done`, `interrotto` altrimenti, con `## Esito` scritto a fine goal. Il piano
+  resta nel system prompt solo finché dura quel goal (poi resta in `lastPlan` e nella storia). Se la nota esiste e l'utente
   l'ha modificata in Obsidian si esegue la **versione salvata nel vault**; i file citati dal piano che non esistono nel progetto vengono
   segnalati al modello e all'utente (§6.12).
 - `/code|/ask|/review|/debug|/grill-me|/boost [msg]`: cambia modalità e, se c'è testo, lo invia.
@@ -634,7 +644,7 @@ piano resta solo in memoria. Il salvataggio è best effort.
 **/approve dalla nota.** Se `planNotePath` esiste ed è leggibile: l'hash dell'intero file è confrontato con `planNoteHash`; se differisce e il corpo di `## Piano`
 (fino al `## ` successivo, fuori dai code fence) non è vuoto, `lastPlan` diventa quel testo e compare l'avviso `Piano modificato in Obsidian: eseguo la versione
 salvata nel vault.`; sezione mancante/vuota → avviso `warn` e resta il piano in memoria. Poi si riscrive **solo** la riga `stato:` (`approvato`; il resto del
-file resta identico byte per byte) e si aggiorna l'hash. A fine turno l'app imposta `stato: eseguito` (turno concluso) o `interrotto` (stop/errore) e riempie
+file resta identico byte per byte) e si aggiorna l'hash. A fine **goal** (l'esecuzione del piano è un goal, §3.8) l'app imposta `stato: eseguito` (goal `done`) o `interrotto` (stop, errore, bloccato, cicli esauriti) e riempie
 `## Esito` con data, file toccati (relativi) e comandi di verifica riusciti (exit 0) di quella esecuzione; `## Piano` non viene mai toccato.
 
 **Controllo percorsi (anti-allucinazione).** `findMissingPlanPaths(plan, root, exists?)` (puro, testato) estrae i percorsi citati (backtick, oppure token con `/`,

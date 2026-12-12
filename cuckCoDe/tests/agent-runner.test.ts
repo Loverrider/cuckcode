@@ -640,7 +640,7 @@ describe('compaction', () => {
 });
 
 describe('plan / approve, one-shot & retired slash commands, sessions', () => {
-  it('/plan is one-shot read-only, preserves lastPlan/planReady and returns to code; /approve executes it', async () => {
+  it('/plan is one-shot read-only, preserves lastPlan/planReady and returns to code; /approve executes it as a goal', async () => {
     const h = setup();
     await h.runner.submit('/plan scrivi un piano per il modulo');
     let state = h.runner.getState();
@@ -651,13 +651,25 @@ describe('plan / approve, one-shot & retired slash commands, sessions', () => {
     expect(mock.requests[0].chat_template_kwargs?.enable_thinking).toBe(true);
     expect(mock.requests[0].tools?.map((t) => t.function.name)).not.toContain('write_file');
 
+    const firstApproveRequest = mock.requests.length;
     await h.runner.submit('/approve');
     state = h.runner.getState();
     expect(state).toMatchObject({ mode: 'code', activeCommand: null, planReady: false });
-    const req = mock.requests.at(-1)!;
+    expect(state.goal).toMatchObject({ phase: 'done' });
+    expect(state.goal?.text).toContain('Esegui il piano approvato');
+    expect(state.goal?.text).toContain(state.lastPlan!);
+    const req = mock.requests[firstApproveRequest];
     expect(String(req.messages[0].content)).toContain('Piano approvato di riferimento');
+    expect(String(req.messages[0].content)).toContain('OBIETTIVO DEL GOAL');
     expect(lastUserText(req)).toMatch(/piano è approvato/);
     expect(req.tools?.map((t) => t.function.name)).toContain('write_file');
+    expect(h.messages().filter((m) => m.kind === 'user').at(-1)).toMatchObject({ text: '/approve' });
+
+    // The plan stays in state and history, but once its goal has ended it is no longer in the system prompt.
+    const before = mock.requests.length;
+    await h.runner.submit('grazie');
+    expect(String(mock.requests[before].messages[0].content)).not.toContain('Piano approvato di riferimento');
+    expect(h.runner.getState().lastPlan).toBe(state.lastPlan);
   });
 
   it('/approve without a plan warns', async () => {

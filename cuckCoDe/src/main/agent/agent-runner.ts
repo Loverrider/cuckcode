@@ -119,6 +119,7 @@ import {
   isContinueMessage,
   todoStats,
 } from './todo-state';
+import { classifyUserMessage } from './intent';
 import { extractExplicitUserRules, SessionWorkingMemory } from './working-memory';
 import {
   coerceArgs,
@@ -186,6 +187,21 @@ const KEPT_REASONING_MAX_CHARS = 2400;
 const TAIL_MESSAGES = 6;
 const SAVE_DEBOUNCE_MS = 400;
 const BUSY_TEXT = 'L’agente è occupato: attendi la fine del turno oppure usa /stop.';
+export const AUTO_GOAL_NOTICE = 'Avviato come /goal (compito rilevato). Per una risposta semplice usa /ask.';
+
+/** What distinguishes a goal started from a plain message, a resume or /approve from a typed `/goal`. */
+interface GoalStartExtra {
+  /** What the user sees as their message instead of `/goal <text>`. */
+  displayText?: string;
+  /** First-cycle prompt instead of the standard goal start prompt. */
+  startPrompt?: string;
+  /** Resume an unfinished goal: the first cycle continues the existing checklist. */
+  resume?: boolean;
+  /** Info notice shown after the first turn. */
+  notice?: string;
+  /** Runs when the goal has ended (before its report): `touchedAtStart` = files touched before the goal began. */
+  onEnd?: (phase: GoalPhase, touchedAtStart: ReadonlyMap<string, { added: number; deleted: number }>) => Promise<void>;
+}
 export const SWITCH_BLOCKED_TEXT = "Ferma l'agente prima di cambiare chat.";
 /** /report shows at most this many characters of the report in chat. */
 const REPORT_SHOW_MAX_CHARS = 20_000;
@@ -552,8 +568,6 @@ interface TurnOptions {
   audit?: boolean;
   /** Text used for vault ranking / [[wikilinks]] instead of the literal prompt (goal cycles). */
   vaultPrompt?: string;
-  /** /approve: the approved plan note stays the one a following /goal links to. */
-  keepApprovedPlan?: boolean;
 }
 
 interface TurnOutcome {
@@ -603,7 +617,7 @@ export class AgentRunner {
   private chat: ChatMeta = { id: newChatId(), projectRoot: null, createdAt: Date.now(), updatedAt: Date.now(), title: '', titleCustom: false, persisted: false, dirty: false };
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   // ---- Message queue (FIFO when running; cleared on stop, drained automatically on turn end)
-  private queue: Array<{ item: QueuedMessage; resolve: () => void }> = [];
+  private queue: Array<{ item: QueuedMessage; resolve: () => void; /** Sent while a goal was running: never starts another goal. */ noAutoGoal: boolean }> = [];
   private draining = false;
   // ---- Stable system prompt cache (preserves llama-server KV cache across turns)
   private baseSystemPrompt: string | null = null;
@@ -637,8 +651,8 @@ export class AgentRunner {
   private goalNote: GoalNoteSpec | null = null;
   /** Plan note of the plan approved last in this chat, until the next prompt: a /goal started right after links to it. */
   private approvedPlanNote: string | null = null;
-  /** How the last turn of runUser ended (null = it threw): read by /approve to mark the plan note eseguito / interrotto. */
-  private lastTurnEnd: { aborted: boolean; failed: boolean } | null = null;
+  /** The approved plan has been executed (its goal ended): it leaves the system prompt but stays in state and history. */
+  private planConsumed = false;
   private doneTodoTitles = new Set<string>();
   // ---- Deterministic compaction state (see task-state.ts): everything here is durable session data, never model text
   /** Archived turns of every lossless compaction of this chat (persisted with the chat). */
@@ -714,7 +728,7 @@ export class AgentRunner {
     if (this.state.running || this.queue.length > 0) {
       const item: QueuedMessage = { id: randomUUID(), text, ts: Date.now() };
       const done = new Promise<void>((resolve) => {
-        this.queue.push({ item, resolve });
+        this.queue.push({ item, resolve, noAutoGoal: this.activeGoal() !== null });
       });
       this.emitState();
       if (!this.state.running) queueMicrotask(() => void this.drainQueue());
@@ -738,11 +752,11 @@ export class AgentRunner {
     this.emitState();
   }
 
-  private async executeInput(text: string): Promise<void> {
+  private async executeInput(text: string, noAutoGoal = false): Promise<void> {
     const slash = parseSlash(text);
     try {
       if (slash) await this.handleSlash(slash.cmd, slash.args);
-      else await this.runUser(text, { showUser: true });
+      else await this.runPlain(text, noAutoGoal);
     } catch (err) {
       this.addSystem('error', (err as Error).message);
     }
@@ -756,7 +770,7 @@ export class AgentRunner {
         const next = this.queue.shift()!;
         this.emitState();
         try {
-          await this.executeInput(next.item.text);
+          await this.executeInput(next.item.text, next.noAutoGoal);
         } finally {
           next.resolve();
         }
@@ -816,19 +830,19 @@ export class AgentRunner {
       this.addSystem('warn', warning);
       prompt = `${APPROVE_PROMPT}\n\n${warning}`;
     }
-    this.state.mode = 'code';
-    this.state.planReady = false;
-    this.emitState();
     this.approvedPlanNote = noteRel;
-    const touchedBefore = new Map(this.touched);
-    const commandsBefore = this.commandLog.length;
-    this.lastTurnEnd = null;
-    await this.runUser(prompt, { showUser: true, displayText: '/approve', keepApprovedPlan: true });
-    if (noteRel) {
-      const end = this.lastTurnEnd as { aborted: boolean; failed: boolean } | null;
-      const ok = end !== null && !end.aborted && !end.failed;
-      await this.closePlanNote(noteRel, ok ? 'eseguito' : 'interrotto', touchedBefore, commandsBefore);
-    }
+    this.planConsumed = false;
+    const plan = this.state.lastPlan;
+    const goalText = `Esegui il piano approvato${noteRel ? ` (nota [[${noteRel.replace(/\.md$/i, '')}|piano]])` : ''}:\n\n${plan}`;
+    // The approved plan is a goal: Fresh-Eyes audit, report and checklist apply; the plan note is closed when the goal ends.
+    await this.startGoal(goalText, null, null, {
+      displayText: '/approve',
+      startPrompt: `${prompt}\n\n${buildGoalStartPrompt()}`,
+      onEnd: async (phase, touchedAtStart) => {
+        this.planConsumed = true;
+        if (noteRel) await this.closePlanNote(noteRel, phase === 'done' ? 'eseguito' : 'interrotto', touchedAtStart, 0);
+      },
+    });
   }
 
   // ------------------------------------------------------------ plan notes (Obsidian)
@@ -982,6 +996,7 @@ export class AgentRunner {
     this.doneTodoTitles.clear();
     this.state.goal = null;
     this.state.lastPlan = null;
+    this.planConsumed = false;
     this.state.planReady = false;
     this.state.planNotePath = null;
     this.state.planNoteHash = null;
@@ -1047,6 +1062,7 @@ export class AgentRunner {
     );
     this.state.todos = file.todos ?? [];
     this.state.lastPlan = file.lastPlan ?? null;
+    this.planConsumed = this.planConsumedIn(this.ui);
     this.state.planReady = file.planReady === true && !!file.lastPlan;
     this.state.planNotePath = file.lastPlan ? (file.planNotePath ?? null) : null;
     this.state.planNoteHash = file.lastPlan ? (file.planNoteHash ?? null) : null;
@@ -1055,6 +1071,7 @@ export class AgentRunner {
     this.state.context.compactions = file.compactions ?? 0;
     this.archiveRefs = sanitizeArchiveRefs(file.archive);
     this.workingMemory.hydrateFromUi(this.ui);
+    this.hydrateVerificationFromUi();
     this.chat = {
       id: file.id,
       projectRoot: file.projectRoot,
@@ -1109,6 +1126,7 @@ export class AgentRunner {
     this.goalNote = null;
     this.doneTodoTitles.clear();
     this.opts.vault?.resetSession();
+    this.planConsumed = false;
     Object.assign(this.state, {
       mode: 'code',
       activeCommand: null,
@@ -1218,6 +1236,7 @@ export class AgentRunner {
     this.ui = data.ui.map((m) => (m.kind === 'assistant' ? { ...m, streaming: false } : m.kind === 'tool' && (m.status === 'running' || m.status === 'pending_approval') ? { ...m, status: 'rejected' as const } : m));
     this.state.todos = data.todos ?? [];
     this.state.lastPlan = data.lastPlan ?? null;
+    this.planConsumed = this.planConsumedIn(this.ui);
     this.state.planReady = false;
     this.state.planNotePath = data.lastPlan ? (data.planNotePath ?? null) : null;
     this.state.planNoteHash = data.lastPlan ? (data.planNoteHash ?? null) : null;
@@ -1241,6 +1260,23 @@ export class AgentRunner {
   listSessions(): Promise<SessionInfo[]> {
     const root = this.opts.getRoot();
     return root ? this.sessions.list(root) : Promise.resolve([]);
+  }
+
+  /**
+   * A plain message (no slash) in the default mode: "continua" after an unfinished goal resumes it, a work request starts as /goal
+   * (deterministic `classifyUserMessage`, setting `autoGoal`), anything else is the normal single turn.
+   */
+  private async runPlain(text: string, noAutoGoal: boolean): Promise<void> {
+    if (this.opts.getSettings().autoGoal !== false && !noAutoGoal && this.state.mode === 'code') {
+      const last = this.state.goal;
+      if (last && last.phase !== 'done' && last.phase !== 'working' && last.phase !== 'audit' && isContinueMessage(text)) {
+        return this.startGoal(last.text, null, null, { displayText: text, resume: true, notice: 'Goal ripreso: stesso obiettivo e stessa checklist.' });
+      }
+      if (classifyUserMessage(text) === 'work') {
+        return this.startGoal(text, null, null, { displayText: text, notice: AUTO_GOAL_NOTICE });
+      }
+    }
+    return this.runUser(text, { showUser: true });
   }
 
   // ------------------------------------------------------------ slash commands
@@ -1432,11 +1468,11 @@ export class AgentRunner {
           this.state.planReady = false;
           this.opts.vault?.resetReadLog();
         }
-        if (!o.keepApprovedPlan) this.approvedPlanNote = null;
+        this.approvedPlanNote = null;
         const out = await this.turn(text, o);
-        this.lastTurnEnd = { aborted: out.aborted, failed: out.failed };
         if (mode === 'plan' && !out.aborted && !out.failed && out.text) {
           this.state.lastPlan = out.text;
+          this.planConsumed = false;
           this.state.planReady = true;
           await this.savePlanNote(out.text, text);
         }
@@ -1451,7 +1487,7 @@ export class AgentRunner {
   }
 
   // ------------------------------------------------------------ goal loop
-  private startGoal(goalText: string, note: GoalNoteSpec | null = null, deadline: number | null = null): Promise<void> {
+  private startGoal(goalText: string, note: GoalNoteSpec | null = null, deadline: number | null = null, extra: GoalStartExtra = {}): Promise<void> {
     return this.work(async (signal) => {
       const settings = this.opts.getSettings();
       this.goalDeadlineHit = false;
@@ -1506,8 +1542,10 @@ export class AgentRunner {
       this.refreshContext(); // the /goal compaction threshold applies from the first state update
       this.emitState();
 
-      let prompt = buildGoalStartPrompt();
-      let displayText: string | undefined = note ? `/goal da nota: ${goalText.split('\n')[0].slice(0, 120)}` : `/goal ${goalText}`;
+      let prompt = extra.resume
+        ? `Riprendi il goal rimasto incompleto: stesso obiettivo, checklist già esistente, nessun lavoro da rifare.\n${buildGoalContinuePrompt(this.state.todos)}`
+        : (extra.startPrompt ?? buildGoalStartPrompt());
+      let displayText: string | undefined = extra.displayText ?? (note ? `/goal da nota: ${goalText.split('\n')[0].slice(0, 120)}` : `/goal ${goalText}`);
       let nextIsAudit = false;
       /** The next turn fixes the issues of a refused Fresh-Eyes audit: its GOAL_COMPLETE goes straight back to the auditor. */
       let nextIsAuditFix = false;
@@ -1533,7 +1571,7 @@ export class AgentRunner {
       this.goalProgressDone = -1;
       this.goalProgressWriter = () => this.writeGoalProgress({ goal, goalText, verification, checkpoint, touchedAtStart });
       // Shown after the first turn, so the very first chat message stays the user's prompt (undoPrompt rewinds to it).
-      const startNotices: Array<[SystemMessage['level'], string]> = [];
+      const startNotices: Array<[SystemMessage['level'], string]> = extra.notice ? [['info', extra.notice]] : [];
       if (checkpoint.enabled) {
         startNotices.push(['info', `Checkpoint git attivi sul branch ${checkpoint.branch}: un commit per ogni voce completata (nessun push, nessun cambio di branch automatico).`]);
       } else if (checkpoint.disabledReason && !/repository git|impostazioni|workspace aperto/.test(checkpoint.disabledReason)) {
@@ -1739,6 +1777,11 @@ export class AgentRunner {
         this.refreshContext();
         this.emitState();
         if (finalPhase === 'done') this.createDecisionDraft(goalText); // before the report, so the goal note can link the Decision
+        try {
+          await extra.onEnd?.(goal.phase, touchedAtStart);
+        } catch (err) {
+          this.addSystem('warn', `Chiusura del goal non completata: ${(err as Error).message}`);
+        }
         await this.finishGoalReport({
           goal,
           goalText,
@@ -2554,13 +2597,29 @@ export class AgentRunner {
       branch: this.branch.branch,
       isWorktree: this.branch.isWorktree,
       todos,
-      lastPlan: this.state.lastPlan,
+      lastPlan: this.promptPlan(),
       vault: { active: this.vaultActive(), context: vaultContext },
       memory: this.opts.memory?.buildPromptBlock(this.projectKey(), this.chat.id) ?? null,
       projectMemory: this.projectMemory ? renderProjectMemoryBlock(this.projectMemory.file, this.projectMemory.text) : null,
       goal: this.activeGoal()?.text ?? null,
       goalNoteTodos: this.goalNote?.todos,
     });
+  }
+
+  /** The plan shown in the system prompt: dropped once its approved goal has ended (state and history keep it). */
+  private promptPlan(): string | null {
+    return this.planConsumed ? null : this.state.lastPlan;
+  }
+
+  /** After a reload: the plan counts as executed when `/approve` is the user's latest plan-related message. */
+  private planConsumedIn(ui: readonly UiMessage[]): boolean {
+    for (let i = ui.length - 1; i >= 0; i--) {
+      const m = ui[i];
+      if (m.kind !== 'user') continue;
+      if (m.text === '/approve') return true;
+      if (/^\/plan\b/.test(m.text)) return false;
+    }
+    return false;
   }
 
   private todosSignature(): string {
@@ -2581,7 +2640,7 @@ export class AgentRunner {
     const key = [
       this.state.mode,
       this.opts.getRoot() ?? '',
-      this.state.lastPlan ?? '',
+      this.promptPlan() ?? '',
       this.goalNote?.todos?.join('|') ?? '',
       this.vaultActive() ? '1' : '0',
       this.projectMemory?.signature ?? '',
@@ -3338,6 +3397,39 @@ export class AgentRunner {
     return g && (g.phase === 'working' || g.phase === 'audit') ? g : null;
   }
 
+  /** Files edited after the last verification; null when some edited file has no recorded position (the order is unknown, never "no"). */
+  private editsAfterVerification(edited: ReadonlyArray<{ file: string }>, v: { editSeq: number } | null): string[] | null {
+    if (!v) return edited.map((f) => f.file);
+    if (edited.some((f) => !this.fileEditSeq.has(f.file.replace(/\\/g, '/').trim()))) return null;
+    return [...this.fileEditSeq].filter(([, seq]) => seq > v.editSeq).map(([f]) => f);
+  }
+
+  /**
+   * A reopened chat has no live verification state: rebuilds it from the persisted tool cards (their order is the real order).
+   * The last verifying run_command card becomes `lastVerification`; edits after that card count as after it.
+   */
+  private hydrateVerificationFromUi(): void {
+    this.resetVerificationState();
+    for (const m of this.ui) {
+      if (m.kind !== 'tool') continue;
+      if ((m.tool === 'edit_file' || m.tool === 'write_file') && m.status === 'done' && m.filePath) {
+        this.fileEditSeq.set(m.filePath.replace(/\\/g, '/').trim(), ++this.editSeq);
+      } else if (m.tool === 'run_command' && (m.status === 'done' || m.status === 'error')) {
+        const cmd = (typeof m.args?.command === 'string' ? m.args.command : m.title.replace(/^run_command\s+/i, '')).replace(/\s+/g, ' ').trim().slice(0, 200);
+        const output = m.output ?? '';
+        // Same filter as the live run: a successful read-only probe is not a verification.
+        if (!cmd || (m.status === 'done' && isReadOnlyCommand(cmd))) continue;
+        this.lastVerification = {
+          command: cmd,
+          ok: m.status === 'done',
+          timedOut: output.includes('[DIAGNOSI TIMEOUT'),
+          tail: output.length > 900 ? output.slice(-900) : output,
+          editSeq: this.editSeq,
+        };
+      }
+    }
+  }
+
   private resetVerificationState(): void {
     this.editSeq = 0;
     this.fileEditSeq.clear();
@@ -3513,7 +3605,7 @@ export class AgentRunner {
       todos: this.state.todos,
       edited,
       verification: v ? { command: v.command, ok: v.ok, timedOut: v.timedOut, tail: v.tail } : null,
-      editedAfterVerification: v ? [...this.fileEditSeq].filter(([, seq]) => seq > v.editSeq).map(([f]) => f) : edited.map((f) => f.file),
+      editedAfterVerification: this.editsAfterVerification(edited, v),
       failed: this.workingMemory.getFailedAttempts(),
       filesRead: this.filesRead(),
       lastNote: this.lastAssistantNote(),

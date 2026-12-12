@@ -14,7 +14,7 @@ const { startMockLlama } = await import(pathToFileURL(ROOT + '/scripts/mock-llam
 
 // Isolated userData profile so E2E never touches live %APPDATA%\cuckCoDe nor the real Obsidian vault.
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cuck-e2e-ud-'));
-fs.writeFileSync(path.join(userDataDir, 'settings.json'), JSON.stringify({ vaultEnabled: false, vaultPath: '' }), 'utf8');
+fs.writeFileSync(path.join(userDataDir, 'settings.json'), JSON.stringify({ vaultEnabled: false, vaultPath: '', autoGoal: false }), 'utf8');
 // Optional guard on a real vault (CUCK_REAL_VAULT); otherwise an empty temp dir, so the check is trivially true and nothing personal is hardcoded.
 const realVaultRoot = process.env.CUCK_REAL_VAULT || fs.mkdtempSync(path.join(os.tmpdir(), 'cuck-e2e-realvault-'));
 const realVaultSessionsDir = path.join(realVaultRoot, '_cuckCoDe', 'Sessions');

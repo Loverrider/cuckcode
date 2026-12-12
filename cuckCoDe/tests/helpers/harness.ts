@@ -98,7 +98,7 @@ export function createHarness(mock: MockLlama, overrides: Partial<Settings> = {}
   const chats = new ChatStore(chatsDir);
   const chatChanges = { count: 0 };
   fs.mkdirSync(root, { recursive: true });
-  const settings: Settings = { ...DEFAULT_SETTINGS, ...overrides };
+  const settings: Settings = { ...DEFAULT_SETTINGS, autoGoal: false, ...overrides };
   const events: AgentEvent[] = [];
   const serverUrl = { value: mock.url };
   const nCtx: { value: number | null } = { value: 16384 };

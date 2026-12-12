@@ -17,7 +17,7 @@ const { startMockLlama } = await import(pathToFileURL(ROOT + '/scripts/mock-llam
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cuck-vault-e2e-'));
 const userDataDir = path.join(tmp, 'userData');
 fs.mkdirSync(userDataDir, { recursive: true });
-fs.writeFileSync(path.join(userDataDir, 'settings.json'), JSON.stringify({ vaultPath: '' }), 'utf8');
+fs.writeFileSync(path.join(userDataDir, 'settings.json'), JSON.stringify({ vaultPath: '', autoGoal: false }), 'utf8');
 const chatsDir = path.join(userDataDir, 'chats');
 const chatDirsBefore = new Set(fs.existsSync(chatsDir) ? fs.readdirSync(chatsDir) : []);
 const cleanupChats = () => {

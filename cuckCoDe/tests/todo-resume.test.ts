@@ -197,7 +197,7 @@ describe('AgentRunner checklist auto-nudges, sync gate and "continua" resume', (
       getRoot: () => ws,
       getProjectRoot: () => ws,
       chats: chatStore,
-      getSettings: () => ({ ...DEFAULT_SETTINGS, serverUrl: mock.url, vaultEnabled: false, vaultPath: '' }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, autoGoal: false, serverUrl: mock.url, vaultEnabled: false, vaultPath: '' }),
       emit: () => undefined,
       onWorkspaceChanged: () => undefined,
       serverUrl: () => mock.url,

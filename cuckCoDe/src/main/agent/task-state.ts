@@ -37,8 +37,8 @@ export interface TaskStateInput {
   todos: readonly Pick<TodoItem, 'id' | 'title' | 'status'>[];
   edited: ReadonlyArray<{ file: string; added: number; deleted: number }>;
   verification: { command: string; ok: boolean; timedOut: boolean; tail: string } | null;
-  /** Files edited after `verification` (all edited files when there is no verification). */
-  editedAfterVerification: readonly string[];
+  /** Files edited after `verification` (all edited files when there is no verification); null = the order of some edit is unknown. */
+  editedAfterVerification: readonly string[] | null;
   failed: ReadonlyArray<{ command: string; error: string; count: number }>;
   filesRead: readonly string[];
   /** Last non-empty assistant text. */
@@ -153,7 +153,9 @@ function render(i: TaskStateInput, scale: number): string {
     lines.push('Ultima verifica: nessun comando registrato.');
   }
   const after = i.editedAfterVerification;
-  lines.push(`Modifiche dopo l’ultima verifica: ${after.length > 0 ? `sì (${after.slice(0, 8).join(', ')}${after.length > 8 ? `, +${after.length - 8}` : ''})` : 'no'}`);
+  lines.push(
+    `Modifiche dopo l’ultima verifica: ${after === null ? 'sconosciuto' : after.length > 0 ? `sì (${after.slice(0, 8).join(', ')}${after.length > 8 ? `, +${after.length - 8}` : ''})` : 'no'}`,
+  );
   // f. failed attempts
   if (i.failed.length > 0) {
     lines.push('Tentativi falliti (non ripeterli):');

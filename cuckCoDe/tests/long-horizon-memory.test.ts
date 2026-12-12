@@ -253,7 +253,7 @@ describe('AgentRunner end-to-end long-horizon learning across chats (no Vault re
       getProjectRoot: () => ws,
       chats: chatStore,
       memory,
-      getSettings: () => ({ ...DEFAULT_SETTINGS, serverUrl: mock.url, vaultEnabled: false, vaultPath: '' }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, autoGoal: false, serverUrl: mock.url, vaultEnabled: false, vaultPath: '' }),
       emit: () => undefined,
       onWorkspaceChanged: () => undefined,
       serverUrl: () => mock.url,

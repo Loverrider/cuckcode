@@ -29,6 +29,7 @@
 //   [[edit:<path>]]      native edit_file <path>: "alpha" -> "beta"
 //   [[goal-cmd:<command>]] /goal flow whose only action is run_command <command>; then text + GOAL_COMPLETE
 //                        (the audit reads goal.txt like [[goal]]); used for approval-tier tests
+//   (no marker)          /approve goal ("Esegui il piano approvato" in the goal spec) without any [[...]] in the plan: like [[goal]]
 //   [[goal-note]]        /goal started from a vault note: update_todo marks "Prima voce" done and "Seconda voce"
 //                        pending -> write_file goal.txt -> text + GOAL_COMPLETE (audit as [[goal]])
 //   [[explore]]          explorer sub-agent (system prompt contains ESPLORATORE): search_files alpha -> read_file
@@ -282,7 +283,9 @@ function plan(body) {
     if (steps === 0) return nativeCall('run_command', { command: goalCmd[1] });
     return done(`Comando eseguito (o in attesa di approvazione). ${GOAL_COMPLETE}`);
   }
-  if (user.includes('[[goal')) {
+  // /approve runs the plan as a goal: a plan without scenario markers completes like [[goal]] (todo -> goal.txt -> COMPLETE).
+  const approvedPlanGoal = goalSpec.includes('Esegui il piano approvato') && !/\[\[(?!_cuckCoDe\/Plans\/)/.test(user);
+  if (user.includes('[[goal') || approvedPlanGoal) {
     const isAudit = user.includes('AUDIT OBBLIGATORIO');
     if (isAudit) {
       const auditNo = messages.filter((m) => m.role === 'user' && textOf(m).includes('AUDIT OBBLIGATORIO')).length;

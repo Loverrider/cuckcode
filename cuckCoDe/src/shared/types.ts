@@ -23,6 +23,8 @@ export interface Settings {
   goalMaxCycles: number;
   goalUseWorktree: boolean;
   goalAutoApprove: boolean;
+  /** A plain message that asks for work (modifica, crea, correggi...) starts as /goal; questions stay normal answers (default true, no UI toggle). */
+  autoGoal: boolean;
   /** Run the isolated read-only Fresh-Eyes Auditor before /goal accepts GOAL_COMPLETE (default true). */
   goalFreshEyesAudit: boolean;
   /** Night shift: unattended /goal survives transient failures (server restart + retry, loop recovery) instead of stopping. */

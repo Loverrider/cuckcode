@@ -36,7 +36,7 @@ flowchart LR
 | Feature | What it does |
 |---|---|
 | Agent loop | Tool-calling loop with file, search, git and command tools; writes and commands need approval unless you turn on auto-approve. |
-| `/goal` | Long autonomous mode: plan, checklist, implement, run tests, then a mandatory self-audit before it stops. |
+| `/goal` | Long autonomous mode: plan, checklist, implement, run tests, then a mandatory self-audit before it stops. Every work request you type (modify, create, fix, implement...) starts as a `/goal` automatically (deterministic, no extra model call); questions and `/ask`, `/plan`, `/review` stay normal answers. `/approve` runs the approved plan as a goal; `continua` resumes an unfinished goal. |
 | Git worktree | Create, switch and remove `git worktree` branches (`cuck/<name>`) from the UI to isolate agent work. |
 | Vault Brain | Indexes an Obsidian-style Markdown vault (BM25 plus link graph) and injects a small, budgeted amount of relevant notes into the prompt. Manual notes are read-only; write-back goes to `_cuckCoDe/` only. |
 | Long-horizon memory | Persists verified `FAIL → edit → PASS` error fixes, user rules and cross-chat summaries locally (`memory_search`, `memory_read_chat`), plus session working memory and resilient `update_todo` checklist with `"continua"` resume. |

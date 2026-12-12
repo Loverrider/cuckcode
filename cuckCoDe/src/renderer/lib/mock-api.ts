@@ -404,6 +404,7 @@ export function createMockApi(): CuckApi {
     goalMaxCycles: 0,
     goalUseWorktree: false,
     goalAutoApprove: true,
+    autoGoal: true,
     goalFreshEyesAudit: true,
     goalAutoRecover: true,
     goalCheckpointCommits: true,

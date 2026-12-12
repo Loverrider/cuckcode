@@ -116,14 +116,16 @@ describe('/approve executes the version saved in the vault', () => {
       return real(r, c);
     });
     const lastPlan = h.runner.getState().lastPlan!;
+    const firstApproveRequest = mock.requests.length;
     await h.runner.submit('/approve');
-    expect(sysPrompt(mock.requests.at(-1)!)).toContain(lastPlan.slice(0, 40));
+    expect(h.runner.getState().goal?.phase).toBe('done'); // /approve runs the plan as a goal
+    expect(sysPrompt(mock.requests[firstApproveRequest])).toContain(lastPlan.slice(0, 40));
     expect(systemTexts(h).some((m) => /Piano modificato in Obsidian/.test(m.text))).toBe(false);
     expect(written[0]).toBe(original.replace('stato: bozza', 'stato: approvato'));
     const finalMd = fx.read(rel);
     expect(parseFrontmatter(finalMd).data.stato).toBe('eseguito');
     expect(finalMd).not.toContain('_in attesa_');
-    expect(finalMd).toMatch(/## Esito\n\n- Data: \d{4}-\d{2}-\d{2} \d{2}:\d{2}\n- Stato: eseguito\n- File toccati: nessuno\n- Verifiche riuscite \(exit 0\): nessuno\n$/);
+    expect(finalMd).toMatch(/## Esito\n\n- Data: \d{4}-\d{2}-\d{2} \d{2}:\d{2}\n- Stato: eseguito\n- File toccati: `goal.txt`\n- Verifiche riuscite \(exit 0\): nessuno\n$/);
     expect(extractPlanSection(finalMd)).toBe(extractPlanSection(original));
     expect(h.runner.getState().planNoteHash).toBe(contentHash(finalMd));
   });
@@ -152,6 +154,8 @@ describe('/approve executes the version saved in the vault', () => {
     const req = mock.requests[firstApproveRequest];
     expect(sysPrompt(req)).toContain('Passo A');
     expect(sysPrompt(req)).not.toContain('Risposta mock');
+    expect(h.runner.getState().goal?.text).toContain('Passo A'); // the goal carries the plan actually approved (the Obsidian edit)
+    expect(h.runner.getState().goal?.text).not.toContain('Risposta mock');
     expect(systemTexts(h).some((m) => m.text === 'Piano modificato in Obsidian: eseguo la versione salvata nel vault.' && m.level === 'info')).toBe(true);
     // only the stato line changed on approval; the user's body (extra section, extra frontmatter key) is untouched
     expect(written[0]).toBe(edited.replace('stato: bozza', 'stato: approvato'));
@@ -163,7 +167,8 @@ describe('/approve executes the version saved in the vault', () => {
     // the mock followed the trigger in the warning: a file was written during the approved run
     expect(h.exists('docs/out.ts')).toBe(true);
     const finalMd = fx.read(rel);
-    const expected = edited.replace('stato: bozza', 'stato: eseguito');
+    // the marker-driven mock run never declares the goal complete: the note ends interrotto (the done path is covered above)
+    const expected = edited.replace('stato: bozza', 'stato: interrotto');
     expect(finalMd.slice(0, finalMd.indexOf('## Esito'))).toBe(expected.slice(0, expected.indexOf('## Esito')));
     expect(finalMd).toContain('- File toccati: `docs/out.ts`');
   });
@@ -171,10 +176,11 @@ describe('/approve executes the version saved in the vault', () => {
   it('Esito lists the verifying commands that exited 0 during the approved run', async () => {
     const { h, fx } = await setupVault();
     const rel = await plan(h);
-    // the mock follows the [[cmd:...]] trigger it finds in the approval prompt (the missing-path warning quotes the plan's path)
-    fx.write(rel, fx.read(rel).replace(/## Piano\n\n[\s\S]*?\n\n(?=## )/, '## Piano\n\nVerifica con `docs/[[cmd:hostname]].md`\n\n'));
+    // the mock follows the [[goal-cmd:...]] trigger of the approved goal (run the command, then complete)
+    fx.write(rel, fx.read(rel).replace(/## Piano\n\n[\s\S]*?\n\n(?=## )/, '## Piano\n\nVerifica con `docs/[[goal-cmd:hostname]].md`\n\n'));
     await h.runner.submit('/approve');
-    expect(h.tools().at(-1)).toMatchObject({ tool: 'run_command', status: 'done' });
+    expect(h.runner.getState().goal?.phase).toBe('done');
+    expect(h.tools().find((t) => t.tool === 'run_command')).toMatchObject({ status: 'done' });
     expect(fx.read(rel)).toMatch(/- Verifiche riuscite \(exit 0\): `hostname`\n/);
   });
 
@@ -184,9 +190,10 @@ describe('/approve executes the version saved in the vault', () => {
       const rel = await plan(h);
       const lastPlan = h.runner.getState().lastPlan!;
       fx.write(rel, fx.read(rel).replace(/## Piano\n\n[\s\S]*?\n\n(?=## )/, replacement));
+      const first = mock.requests.length;
       await h.runner.submit('/approve');
       expect(systemTexts(h).some((m) => m.level === 'warn' && /«## Piano».*vuota o mancante/.test(m.text))).toBe(true);
-      expect(sysPrompt(mock.requests.at(-1)!)).toContain(lastPlan.slice(0, 40));
+      expect(sysPrompt(mock.requests[first])).toContain(lastPlan.slice(0, 40));
       expect(parseFrontmatter(fx.read(rel)).data.stato).toBe('eseguito');
       mock.requests.length = 0;
     }
@@ -196,8 +203,9 @@ describe('/approve executes the version saved in the vault', () => {
     const { h, fx } = await setupVault();
     const rel = await plan(h);
     fs.rmSync(path.join(fx.root, ...rel.split('/')));
+    const first = mock.requests.length;
     await h.runner.submit('/approve');
-    expect(sysPrompt(mock.requests.at(-1)!)).toContain('Piano approvato di riferimento');
+    expect(sysPrompt(mock.requests[first])).toContain('Piano approvato di riferimento');
     expect(fx.exists(rel)).toBe(false);
   });
 
@@ -222,18 +230,20 @@ describe('path check without a vault (in-memory plan)', () => {
     fs.mkdirSync(path.join(h.root, 'src'), { recursive: true });
     fs.writeFileSync(path.join(h.root, 'src', 'real.ts'), '// ok\n');
     await h.runner.submit('/plan Modifica src/real.ts e src/ghost.ts');
+    const first = mock.requests.length;
     await h.runner.submit('/approve');
-    const req = mock.requests.at(-1)!;
+    const req = mock.requests[first];
     expect(lastUser(req)).toMatch(/piano è approvato/);
     expect(lastUser(req)).toContain('Attenzione — il piano cita file che NON esistono nel progetto: src/ghost.ts.');
-    expect(lastUser(req)).not.toContain('src/real.ts');
+    expect(lastUser(req)).not.toMatch(/NON esistono nel progetto: [^.]*src\/real\.ts/); // the plan itself (goal contract) still names it
     expect(h.messages().filter((m) => m.kind === 'user').at(-1)).toMatchObject({ text: '/approve' }); // the user sees /approve, not the warning
 
     const clean = createHarness(mock);
     harnesses.push(clean);
     await clean.runner.submit('/plan Descrivi i passi senza citare file');
+    const cleanFirst = mock.requests.length;
     await clean.runner.submit('/approve');
-    expect(lastUser(mock.requests.at(-1)!)).not.toContain('Attenzione');
+    expect(lastUser(mock.requests[cleanFirst])).not.toContain('Attenzione');
   });
 });
 
@@ -275,10 +285,19 @@ describe('/goal -> note in _cuckCoDe/Goals', () => {
     expect(body).not.toContain('Decisione:');
   });
 
-  it('links the Fix saved while the goal ran, the plan notes cited in the goal text and the plan approved right before', async () => {
+  it('/approve is itself a goal: its note links the approved plan once (goal text link + approved note)', async () => {
     const { h, fx } = await setupVault({ goalAutoApprove: true });
     const planRel = await plan(h);
     await h.runner.submit('/approve');
+    expect(goalNotes(fx)).toHaveLength(1);
+    const body = parseFrontmatter(fx.read(`_cuckCoDe/Goals/${goalNotes(fx)[0]}`)).body;
+    expect(body.match(/- Piano:/g)).toHaveLength(1);
+    expect(body).toContain(`- Piano: [[${planRel.replace(/\.md$/, '')}|`);
+  });
+
+  it('links the Fix saved while the goal ran and the plan notes cited in the goal text (the missing one is dropped)', async () => {
+    const { h, fx } = await setupVault({ goalAutoApprove: true });
+    const planRel = await plan(h);
     const goal = h.runner.submit(`/goal [[goal]] crea goal.txt seguendo [[${planRel.replace(/\.md$/, '')}|il piano]] e [[_cuckCoDe/Plans/2026-01-01-inesistente]]`);
     await waitFor(() => h.runner.getState().running);
     h.vault!.addLesson(buildProposalDraft({ category: 'Fixes', title: 'Fix durante il goal', content: 'corretto', links: [], project: 'ws' }));
@@ -286,7 +305,7 @@ describe('/goal -> note in _cuckCoDe/Goals', () => {
     const [file] = goalNotes(fx);
     const body = parseFrontmatter(fx.read(`_cuckCoDe/Goals/${file}`)).body;
     expect(body).toContain(`- Piano: [[${planRel.replace(/\.md$/, '')}|`);
-    expect(body.match(/- Piano:/g)).toHaveLength(1); // cited + approved = same note, listed once; the missing one is dropped
+    expect(body.match(/- Piano:/g)).toHaveLength(1); // only the existing cited note is listed
     expect(body).not.toMatch(/- Piano:.*inesistente/);
     expect(body).toMatch(/- Fix: \[\[_cuckCoDe\/Fixes\/[^\]|]+\|/);
   });
@@ -297,7 +316,8 @@ describe('/goal -> note in _cuckCoDe/Goals', () => {
     await h.runner.submit('/approve');
     await h.runner.submit('ciao');
     await h.runner.submit('/goal [[goal]] crea goal.txt');
-    const [file] = goalNotes(fx);
+    const file = goalNotes(fx).find((f) => f.includes('crea-goal-txt'))!; // the first note belongs to the /approve goal
+    expect(goalNotes(fx)).toHaveLength(2);
     expect(parseFrontmatter(fx.read(`_cuckCoDe/Goals/${file}`)).body).not.toContain('- Piano:');
   });
 
