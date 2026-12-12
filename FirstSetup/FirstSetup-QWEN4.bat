@@ -49,32 +49,38 @@ param(
   [switch]$SkipDownloads,
   [switch]$NoLaunch,
   [switch]$SkipVcRedist,
+  [ValidateSet('', 'IQ3_XXS', 'IQ2_S')]
+  [string]$Quant = "",   # vuoto = automatico: IQ3_XXS, oppure IQ2_S su PC con poca VRAM e poca RAM
+  [switch]$SkipEmbed,    # non scarica il modello di embedding per la ricerca ibrida nel vault
   [switch]$VerifyHash,   # mantenuto per compatibilita: la verifica SHA256 e' ora attiva di default
   [switch]$SkipHash      # disattiva la verifica SHA256 del modello principale
 )
 
 # ----------------------------------------------------------------------------
 # MODELLO E VERIFICA SHA256
-#   URL:    https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf
-#   SHA256: e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38  (13386391840 byte)
+#   Repo:   https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF
+#   IQ3_XXS: 8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3  (15537914144 byte, default)
+#   IQ2_S:   e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38  (13386391840 byte)
 #   Fonte:  https://huggingface.co/api/models/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/tree/main  -> campo lfs.oid
+#   Embedding (vault): Qwen/Qwen3-Embedding-0.6B-GGUF, Qwen3-Embedding-0.6B-Q8_0.gguf
+#            06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439  (639150592 byte)
 #   La verifica e' attiva di default; usa -SkipHash per saltarla.
 #
-# SCELTA DEL MODELLO E HARDWARE (quantizzazione IQ2_S, ~12,5 GiB, MoE 35B con ~3B parametri attivi)
-#   Lo script scarica sempre lo stesso file IQ2_S + Engram IQ4_NL (PLE su SSD, via mmap) e adatta
-#   automaticamente contesto e offload MoE alla VRAM rilevata (vedi "Calcolo automatico contesto"):
+# SCELTA DEL MODELLO E HARDWARE (MoE 35B con ~3B parametri attivi)
+#   Default IQ3_XXS (~14,5 GiB, qualita' vicina a BF16). Senza -Quant, su PC con meno di 8 GB di VRAM
+#   E meno di 32 GB di RAM usa IQ2_S (~12,5 GiB). Sempre + Engram IQ4_NL (PLE su SSD, via mmap).
+#   Contesto e offload MoE si adattano alla VRAM rilevata (vedi "Calcolo automatico contesto"):
 #     - 8 GB VRAM  : contesto 32768; i layer MoE che non entrano restano in RAM/CPU (--fit on). Funziona, piu lento.
 #     - 12 GB VRAM : (CUDA) contesto 65536; la maggior parte dei layer MoE sta in VRAM.
 #     - 16+ GB VRAM: (CUDA) contesto 65536; quasi tutto in VRAM, massima velocita.
 #     - < 8 GB / senza GPU: contesto 16384, inferenza prevalentemente su CPU (lenta). Consigliati 32 GB di RAM.
-#   Per quantizzazioni piu alte (es. IQ3_XXS, ~14,5 GiB) cambia $MODEL_* e serve piu VRAM/RAM.
 # ----------------------------------------------------------------------------
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 # ============================================================================
-# CONFIGURAZIONE UFFICIALE (verificata: llama.cpp b13030 + Qwen4-35B-A3B IQ2_S)
+# CONFIGURAZIONE UFFICIALE (verificata: llama.cpp b13030 + Qwen4-35B-A3B IQ3_XXS / IQ2_S)
 # ============================================================================
 $LLAMA_BUILD       = "b13030"
 $LLAMA_BASE_URL    = "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD"
@@ -84,15 +90,25 @@ $URL_LLAMA_VULKAN  = "$LLAMA_BASE_URL/llama-$LLAMA_BUILD-bin-win-vulkan-x64.zip"
 $URL_LLAMA_CPU     = "$LLAMA_BASE_URL/llama-$LLAMA_BUILD-bin-win-cpu-x64.zip"
 $URL_VCREDIST      = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 
-$MODEL_SUBDIR      = "models\GSQ-RCO-IQ2_S"
-$MODEL_FILE_NAME   = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"
-$MODEL_URL         = "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/resolve/main/$MODEL_FILE_NAME"
-$MODEL_SIZE_BYTES  = [int64]13386391840
-$MODEL_SHA256      = "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38"
+$MODEL_REPO_URL    = "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/resolve/main"
+$MODEL_QUANTS      = @{
+  'IQ3_XXS' = @{ Size = [int64]15537914144; Sha256 = "8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3" }
+  'IQ2_S'   = @{ Size = [int64]13386391840; Sha256 = "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38" }
+}
+# $MODEL_SUBDIR / $MODEL_FILE_NAME / $MODEL_URL / $MODEL_SIZE_BYTES / $MODEL_SHA256 si impostano dopo il rilevamento hardware.
 
+# L'Engram e' condiviso da tutte le quantizzazioni e resta in models\GSQ-RCO-IQ2_S (percorso atteso da start-server.ps1).
+$ENGRAM_SUBDIR     = "models\GSQ-RCO-IQ2_S"
 $ENGRAM_FILE_NAME  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf"
 $ENGRAM_URL        = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
 $ENGRAM_SIZE_BYTES = [int64]11520258240
+
+# Modello di embedding per la ricerca ibrida nel vault (default di cuckCoDe, gira su CPU).
+$EMBED_SUBDIR      = "models\embed"
+$EMBED_FILE_NAME   = "Qwen3-Embedding-0.6B-Q8_0.gguf"
+$EMBED_URL         = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/$EMBED_FILE_NAME"
+$EMBED_SIZE_BYTES  = [int64]639150592
+$EMBED_SHA256      = "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
 
 $SERVER_PORT       = 8080
 
@@ -236,7 +252,7 @@ Write-Host "==============================================================" -For
 Write-Host "  Prepara da zero un PC Windows con:" -ForegroundColor White
 Write-Host "   1. Prerequisiti Windows (VC++ x64)" -ForegroundColor Gray
 Write-Host "   2. Motore llama.cpp $LLAMA_BUILD (CUDA 12.4 / Vulkan / CPU auto)" -ForegroundColor Gray
-Write-Host "   3. Modello Qwen4-35B-A3B IQ2_S (12.47 GiB) + Engram (10.73 GiB)" -ForegroundColor Gray
+Write-Host "   3. Modello Qwen4-35B-A3B IQ3_XXS (14.47 GiB; IQ2_S su PC con poca memoria) + Engram (10.73 GiB) + embedding vault (0.60 GiB)" -ForegroundColor Gray
 Write-Host "   4. Tutti gli script e configurazioni per cuckCoDe.exe" -ForegroundColor Gray
 Write-Host "   5. Avvio immediato del server AI + apertura di cuckCoDe.exe" -ForegroundColor Gray
 Write-Host "==============================================================" -ForegroundColor Cyan
@@ -342,6 +358,22 @@ if ($nvidiaDriver) {
 }
 Write-Info "Backend:  $($gpuBackend.ToUpper()) | RAM: ${ramGiB} GB | Threads: $threads | Contesto: $ctxSize token"
 
+# Scelta della quantizzazione: IQ3_XXS salvo PC con poca VRAM E poca RAM (dove IQ2_S va in paging meno spesso).
+if (-not $Quant) {
+  if ($gpuVramMiB -lt 7500 -and $ramGiB -gt 0 -and $ramGiB -lt 30) {
+    $Quant = 'IQ2_S'
+    Write-Warn "Meno di 8 GB di VRAM e meno di 32 GB di RAM: scarico IQ2_S (piu leggero). Per forzare IQ3_XXS usa -Quant IQ3_XXS."
+  } else {
+    $Quant = 'IQ3_XXS'
+  }
+}
+$MODEL_SUBDIR     = "models\GSQ-RCO-$Quant"
+$MODEL_FILE_NAME  = "Qwen4-35B-A3B-GSQ-RCO-$Quant-abliterated-00001-of-00002.gguf"
+$MODEL_URL        = "$MODEL_REPO_URL/$MODEL_FILE_NAME"
+$MODEL_SIZE_BYTES = $MODEL_QUANTS[$Quant].Size
+$MODEL_SHA256     = $MODEL_QUANTS[$Quant].Sha256
+Write-Info "Modello:  Qwen4-35B-A3B $Quant ($(Format-GiB $MODEL_SIZE_BYTES))"
+
 # ============================================================================
 # SCELTA CARTELLA DI INSTALLAZIONE
 # ============================================================================
@@ -378,7 +410,10 @@ $InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
 $LlamaDir   = Join-Path $InstallDir "llama.cpp"
 $ModelDir   = Join-Path $InstallDir $MODEL_SUBDIR
 $ModelPath  = Join-Path $ModelDir $MODEL_FILE_NAME
-$EngramPath = Join-Path $ModelDir $ENGRAM_FILE_NAME
+$EngramDir  = Join-Path $InstallDir $ENGRAM_SUBDIR
+$EngramPath = Join-Path $EngramDir $ENGRAM_FILE_NAME
+$EmbedDir   = Join-Path $InstallDir $EMBED_SUBDIR
+$EmbedPath  = Join-Path $EmbedDir $EMBED_FILE_NAME
 $WorkDir    = Join-Path $InstallDir "workspace"
 $TmpDir     = Join-Path $InstallDir "_tmp"
 
@@ -395,6 +430,10 @@ if ($psDrive) {
     if ($curModel -lt $MODEL_SIZE_BYTES) { $neededBytes += ($MODEL_SIZE_BYTES - $curModel) }
     $curEngram = if (Test-Path -LiteralPath $EngramPath) { (Get-Item -LiteralPath $EngramPath).Length } else { 0 }
     if ($curEngram -lt $ENGRAM_SIZE_BYTES) { $neededBytes += ($ENGRAM_SIZE_BYTES - $curEngram) }
+    if (-not $SkipEmbed) {
+      $curEmbed = if (Test-Path -LiteralPath $EmbedPath) { (Get-Item -LiteralPath $EmbedPath).Length } else { 0 }
+      if ($curEmbed -lt $EMBED_SIZE_BYTES) { $neededBytes += ($EMBED_SIZE_BYTES - $curEmbed) }
+    }
   }
   $freeBytes = [int64]$psDrive.Free
   Write-Info "Spazio libero su ${driveLetter}: $(Format-GiB $freeBytes) (richiesti almeno $(Format-GiB $neededBytes))"
@@ -411,7 +450,7 @@ if (-not $Yes) {
 
 # Crea struttura cartelle
 if (-not $DryRun) {
-  foreach ($d in @($InstallDir, $LlamaDir, $ModelDir, $WorkDir, $TmpDir)) {
+  foreach ($d in @($InstallDir, $LlamaDir, $ModelDir, $EngramDir, $WorkDir, $TmpDir)) {
     if (-not (Test-Path -LiteralPath $d)) {
       New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
@@ -505,9 +544,9 @@ if (-not $DryRun -and -not $SkipDownloads) {
 }
 
 # ============================================================================
-# STEP 3/6 - DOWNLOAD MODELLO QWEN4-35B-A3B + ENGRAM PLE (~23.2 GiB totali)
+# STEP 3/6 - DOWNLOAD MODELLO QWEN4-35B-A3B + ENGRAM PLE + EMBEDDING (~25.8 GiB con IQ3_XXS)
 # ============================================================================
-Write-Step "3/6 - Modello Qwen4-35B-A3B IQ2_S + Engram IQ4_NL (riprende se interrotto)"
+Write-Step "3/6 - Modello Qwen4-35B-A3B $Quant + Engram IQ4_NL + embedding vault (riprende se interrotto)"
 
 if ($SkipDownloads) {
   Write-Info "Download modelli saltati (-SkipDownloads)."
@@ -516,7 +555,7 @@ if ($SkipDownloads) {
     -Url $MODEL_URL `
     -DestPath $ModelPath `
     -ExpectedBytes $MODEL_SIZE_BYTES `
-    -Label "Qwen4-35B-A3B IQ2_S (Modello principale)" `
+    -Label "Qwen4-35B-A3B $Quant (Modello principale)" `
     -CheckGguf
 
   if ($SkipHash) {
@@ -536,6 +575,27 @@ if ($SkipDownloads) {
     -ExpectedBytes $ENGRAM_SIZE_BYTES `
     -Label "Qwen4-35B-A3B Engram IQ4_NL (Memoria PLE su SSD)" `
     -CheckGguf
+
+  if ($SkipEmbed) {
+    Write-Info "Modello di embedding saltato (-SkipEmbed): la ricerca nel vault resta BM25."
+  } else {
+    if (-not $DryRun -and -not (Test-Path -LiteralPath $EmbedDir)) {
+      New-Item -ItemType Directory -Path $EmbedDir -Force | Out-Null
+    }
+    Invoke-ResumableDownload `
+      -Url $EMBED_URL `
+      -DestPath $EmbedPath `
+      -ExpectedBytes $EMBED_SIZE_BYTES `
+      -Label "Qwen3-Embedding-0.6B Q8_0 (ricerca ibrida nel vault)" `
+      -CheckGguf
+    if (-not $SkipHash -and -not $DryRun) {
+      $embedHash = (Get-FileHash -LiteralPath $EmbedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($embedHash -ne $EMBED_SHA256) {
+        throw "SHA256 non corrispondente per il modello di embedding! Atteso $EMBED_SHA256, ottenuto $embedHash."
+      }
+      Write-Ok "SHA256 embedding verificato."
+    }
+  }
 }
 
 # Pulizia cartella temporanea se vuota
@@ -559,7 +619,7 @@ param(
   [int]`$ReasoningBudget = -1,
   [string]`$ReasoningBudgetMessage = "I have thought long enough. I will stop reasoning now and immediately emit the next tool call or final answer based on what I know.",
   [ValidateSet('IQ2_S', 'IQ3_XXS')]
-  [string]`$Quant = 'IQ2_S',
+  [string]`$Quant = '$Quant',
   [int]`$CacheRamMiB = 2048,
   [switch]`$NoMtp
 )
@@ -568,15 +628,18 @@ param(
 `$ErrorActionPreference = "Stop"
 `$Root = Split-Path -Parent `$MyInvocation.MyCommand.Path
 `$ServerExe = Join-Path `$Root "llama.cpp\llama-server.exe"
-`$PlePath = Join-Path (Join-Path `$Root "$MODEL_SUBDIR") "$ENGRAM_FILE_NAME"
+`$PlePath = Join-Path (Join-Path `$Root "$ENGRAM_SUBDIR") "$ENGRAM_FILE_NAME"
 function Get-QuantModelPath([string]`$q) {
   Join-Path `$Root ("models\GSQ-RCO-" + `$q + "\Qwen4-35B-A3B-GSQ-RCO-" + `$q + "-abliterated-00001-of-00002.gguf")
 }
 `$ModelPath = Get-QuantModelPath `$Quant
-if (`$Quant -ne 'IQ2_S' -and -not (Test-Path -LiteralPath `$ModelPath)) {
-  Write-Warning "Modello `$Quant non presente (`$ModelPath): uso IQ2_S scaricato dal setup."
-  `$Quant = 'IQ2_S'
-  `$ModelPath = Get-QuantModelPath `$Quant
+if (-not (Test-Path -LiteralPath `$ModelPath)) {
+  `$other = if (`$Quant -eq 'IQ3_XXS') { 'IQ2_S' } else { 'IQ3_XXS' }
+  if (Test-Path -LiteralPath (Get-QuantModelPath `$other)) {
+    Write-Warning "Modello `$Quant non presente (`$ModelPath): uso `$other."
+    `$Quant = `$other
+    `$ModelPath = Get-QuantModelPath `$Quant
+  }
 }
 
 if (-not (Test-Path -LiteralPath `$ServerExe)) {

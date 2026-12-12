@@ -49,7 +49,7 @@ flowchart LR
 - Windows 10 or 11, x64
 - NVIDIA GPU recommended. 12 GB VRAM is the tested target (about 11.6 GB used at 64K context). With 8 GB expect partial CPU offload and lower speed; with 16 GB or more more layers stay on the GPU. These two are guidance, not benchmarks. FirstSetup falls back to Vulkan (AMD/Intel) or CPU.
 - 16 GB RAM (tested)
-- About 27 GB free disk (about 24 GB download), SSD/NVMe strongly recommended because the engram file is read from disk on demand
+- About 30 GB free disk (about 28 GB download), SSD/NVMe strongly recommended because the engram file is read from disk on demand
 - Node.js 22 only if you build from source
 
 Reference numbers on RTX 3060 12 GB, 16 GB RAM, NVMe: 33 to 52 tokens/s generation with MTP speculative decoding, model load about 14 s.
@@ -62,7 +62,7 @@ git clone https://github.com/Loverrider/cuckcode.git
 cd cuckcode
 .\setup.bat
 ```
-Or simply **double-click `setup.bat`** in the cloned folder. It automatically targets the cloned directory, installs Visual C++ runtime if missing, picks the right `llama.cpp` build for your GPU (CUDA / Vulkan / CPU), downloads and SHA256-verifies the model (~24 GB, resumable), downloads `cuckCoDe.exe` from the latest GitHub Release (or builds it locally from source if Node.js 22 is installed), starts the server on `http://127.0.0.1:8080` and opens `cuckCoDe.exe`.
+Or simply **double-click `setup.bat`** in the cloned folder. It automatically targets the cloned directory, installs Visual C++ runtime if missing, picks the right `llama.cpp` build for your GPU (CUDA / Vulkan / CPU), downloads and SHA256-verifies the model (`IQ3_XXS`), the engram file and the vault embedding model (~28 GB, resumable), downloads `cuckCoDe.exe` from the latest GitHub Release (or builds it locally from source if Node.js 22 is installed), starts the server on `http://127.0.0.1:8080` and opens `cuckCoDe.exe`.
 
 ### Option B — Standalone installer (no Git, no Node.js)
 1. Download `FirstSetup-QWEN4.bat` (and optionally `cuckCoDe.exe`) from the [latest release](https://github.com/Loverrider/cuckcode/releases/latest).
@@ -71,7 +71,7 @@ Or simply **double-click `setup.bat`** in the cloned folder. It automatically ta
 
 Useful options for both `setup.bat` and `FirstSetup-QWEN4.bat`: `-Yes` (no prompts), `-InstallDir "<install-dir>"`, `-SkipHash`, `-DryRun -Yes` (simulate). See `FirstSetup/LEGGIMI.txt` (Italian).
 
-Optional extras (not downloaded by the setup): put the `IQ3_XXS` quant in `models\GSQ-RCO-IQ3_XXS\` and cuckCoDe uses it automatically (setting `modelQuant: auto`; it falls back to `IQ2_S` when the file is missing); put an embedding model such as `Qwen3-Embedding-0.6B-Q8_0.gguf` in `models\embed\` to enable the hybrid vault search. The generated `start-server.ps1` accepts `-Quant IQ2_S|IQ3_XXS`, `-CtxSize`, `-CacheRamMiB` (default 2048) and `-ReasoningBudget`, the same as the one in the repository.
+The setup downloads the `IQ3_XXS` quant (14.47 GiB). On a PC with less than 8 GB of VRAM and less than 32 GB of RAM it picks the lighter `IQ2_S` (12.47 GiB) instead; `-Quant IQ3_XXS` or `-Quant IQ2_S` forces one. It also downloads `Qwen3-Embedding-0.6B-Q8_0.gguf` into `models\embed\` for the hybrid vault search (`-SkipEmbed` to skip it); turn the search on in the Vault panel. cuckCoDe picks `IQ3_XXS` automatically when it is present (setting `modelQuant: auto`). The generated `start-server.ps1` accepts `-Quant IQ2_S|IQ3_XXS`, `-CtxSize`, `-CacheRamMiB` (default 2048) and `-ReasoningBudget`, the same as the one in the repository.
 
 **SmartScreen:** `cuckCoDe.exe` is not code-signed, so Windows shows "Windows protected your PC". Verify the SHA256, then choose "More info", "Run anyway".
 
@@ -105,7 +105,7 @@ Use `npm.cmd` if PowerShell's ExecutionPolicy blocks `npm`. CI runs the same ste
 
 ## About the model (abliterated)
 
-The default model is `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ2_S`, 12.47 GiB, plus the `engram-IQ4_NL` file, 10.73 GiB). "Abliterated" means the weights were edited to remove the model's built-in refusal behavior. It will not decline requests the original model would, so it also will not warn you about risky ones. cuckCoDe's approval prompts and command filter exist partly for this reason. If you prefer a model with its original safety tuning, use an official one from https://huggingface.co/Qwen and point the launch script at it; speed and VRAM use will differ from the numbers above.
+The default model is `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ3_XXS`, 14.47 GiB, or `IQ2_S`, 12.47 GiB, on low-memory PCs, plus the `engram-IQ4_NL` file, 10.73 GiB). "Abliterated" means the weights were edited to remove the model's built-in refusal behavior. It will not decline requests the original model would, so it also will not warn you about risky ones. cuckCoDe's approval prompts and command filter exist partly for this reason. If you prefer a model with its original safety tuning, use an official one from https://huggingface.co/Qwen and point the launch script at it; speed and VRAM use will differ from the numbers above.
 
 ## Security
 
