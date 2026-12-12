@@ -528,10 +528,14 @@ Cambio workspace/worktree → ricalcolo e re-index se il vault cambia.
 
 #### 6.4.1 Ricerca semantica ibrida (opzionale, `semantic-index.ts`, `embed-profiles.ts`, `semantic-sections.ts`)
 Criterio: **precisione prima del richiamo** — poche note pertinenti, mai contesto irrilevante (induce risposte inventate).
-- **Spenta di default** (`settings.vaultSemantic=false`) finché la soglia non è calibrata con `scripts/eval/vault-retrieval.ts`. Spenta, oppure server/indice non pronti,
+- **Spenta di default** (`settings.vaultSemantic=false`): misura del 12/12/2026 sul vault reale (437 note, 3166 sezioni, 40 domande in
+  `risultatiTest/vault-eval/queries.json`, `node scripts/eval/run-vault-retrieval.mjs`): BM25 recall@5 95%, MRR 0,82; ibrido con Qwen3-Embedding-0.6B
+  recall@5 95%, MRR 0,85 (parafrasi 0,71 → 0,77), 1,2 GB RAM, 84 ms a query, indice iniziale 138 s; ibrido con EmbeddingGemma-300M recall@5 93%
+  (perde un bersaglio che BM25 trovava), MRR 0,83. Il richiamo non migliora → resta un'opzione. Spenta, oppure server/indice non pronti,
   oppure query oltre il timeout: il percorso è **identico** al solo BM25 (`rankSections` con `semantic` assente = codice invariato; testato).
-- Modello: `settings.vaultEmbedModel` = nome file in `<qwenRoot>/models/embed/` (default `embeddinggemma-300M-Q8_0.gguf`). Il registro `EMBED_PROFILES`
-  fissa per file pooling, prefissi query/documento, `maxChars` 2000 e `minCosine` (soglia di rilevanza, per ora 0.0); un file non in registro è "non disponibile" (niente indovinelli).
+- Modello: `settings.vaultEmbedModel` = nome file in `<qwenRoot>/models/embed/` (default `Qwen3-Embedding-0.6B-Q8_0.gguf`: l'unico che non ha mai peggiorato il ritrovamento). Il registro `EMBED_PROFILES`
+  fissa per file pooling, prefissi query/documento, `maxChars` 2000 e `minCosine` (soglia di rilevanza tarata: la più alta che tiene il 100% dei 40 bersagli —
+  Qwen3 0,40, Gemma 0,35); un file non in registro è "non disponibile" (niente indovinelli).
 - `SemanticIndex` (di proprietà di `VaultService`) gestisce un `EmbedServer` su CPU (`llama-server --embeddings`, porta 8091, 2 thread, priorità bassa) e lo store in
   `<userData>/vault-embeddings/` (chiave sha1(realpath vault | modello)). Avvio all'attivazione e alla scelta del vault; stop (e abort della sync) a setting off, cambio vault, `before-quit`.
   Una porta già occupata o un `pid` non nostro → `non disponibile` (mai usato un processo estraneo).
@@ -577,10 +581,17 @@ Evento `vault:event {type:'turn'}` con `VaultTurnContext` (iniezioni, token, mot
 ### 6.7 Write-back (`writeback.ts`) — solo `_cuckCoDe/`
 - Scheda atomica `Fixes`: frontmatter `type: fix`, `error_signature`, `error_key`, `root_cause`, `verified_fix`, `stack: [...]`,
   `verified_at` (ISO), `project`, `links: ["[[…]]"]`; corpo: comando, estratto errore, file modificati con diff stat, comando di verifica
-  riuscito, `## Collegamenti` con i `[[wikilink]]` alle note iniettate nel turno. `root_cause`/`verified_fix` da una chiamata LLM breve
+  riuscito, `## Collegamenti` con link **in forma con percorso** (`[[cartella/Nota|Titolo]]`, max 6, `linkNotesFromTurn`): solo note **usate davvero** —
+  aperte con `vault_read` o citate dall'utente/dalla nota del goal (canale `spec`); le note solo iniettate da BM25 no (in una prova reale la Fix di un
+  parser INI finiva collegata a "Database NoSQL", "Roblox DataStore", "GraphQL" per parole comuni). Mai regole, memoria errori, lo script o note
+  `_cuckCoDe/`, e solo note presenti nell'indice (`VaultService.currentLinkNotes`). `root_cause`/`verified_fix` da una chiamata LLM breve
   (thinking OFF, max_tokens 300, niente tools) con fallback deterministico (file modificati + diff stat) se il server non risponde.
 - Al completamento di `/goal` → `LessonDraft` `Decisions` (obiettivo, checklist finale, file cambiati, verifiche eseguite, link).
-- `vault_propose_note` → `LessonDraft` (`source:'model-proposal'`, frontmatter `type: proposal`, `fonte: modello`).
+- `vault_propose_note` → `LessonDraft` (`source:'model-proposal'`, frontmatter `type: proposal`, `fonte: modello`). I titoli in `links[]` dati dal
+  modello passano dalla risoluzione dell'indice (`resolveLink`): un titolo inventato viene scartato, mai scritto come link rotto.
+- Riparazione una tantum (`link-repair.ts`, all'apertura di un vault scrivibile): nelle sole note `_cuckCoDe/Fixes|Decisions/*.md` scritte dalle
+  versioni precedenti, un `[[link]]` che non risolve (o che punta al vecchio `Memory.md`) esce dalla lista `links:` e dalle righe `- [[…]]`, altrove
+  diventa testo semplice; i link con percorso verso `_cuckCoDe/` (hub, piani) restano. Note dell'utente e `Sessions/` mai toccate. Idempotente.
 - Provenienza nel frontmatter: Fix e Decisioni portano `fonte: verificato` (la Decisione nasce solo con `/goal` chiuso in `done`, cioè dopo
   auto-audit + Fresh-Eyes), `progetto: "[[_cuckCoDe/Projects/<Nome>|<Nome>]]"` e `tags: [cuckcode, cuckcode/fix|cuckcode/decisione]`.
   `vault_read` di una nota `type: proposal`/`fonte: modello` inizia con la riga `⚠ Nota proposta dal modello, NON verificata: controlla nel codice prima di basarti su di essa.`
@@ -636,6 +647,9 @@ Staleness: un fatto di progetto con `files` i cui file sono **tutti** spariti (r
 - `Preferenze.md` (`tipo: memoria`): fatti globali in 3 gruppi `## Dette da te` / `## Verificate` / `## Da verificare (salvate dal modello)`, una riga
   per fatto `- **[categoria]** testo ^m-xxxxxxxx` (block id Obsidian = 8 hex dell'uuid, unico per file).
 - `Projects/<Nome>.md` (`tipo: progetto`, `percorso`, `stack`, `tags: [cuckcode, progetto/<slug>]`): `## Memoria del progetto` (stessi 3 gruppi, modificabile) +
+  `## Come si verifica` (generata, non riletta: comandi di test/build/typecheck/lint riusciti in un goal chiuso `done` o in una fix verificata —
+  `isVerificationCommand`, senza `cd …;` e filtri d'uscita, uno per forma, i 6 più recenti, `MemoryProjectEntry.verifiedCommands`; gli stessi, max 4,
+  in una riga del blocco `<agent_memory>` del progetto attivo, così il modello verifica con i comandi del progetto invece di indovinarli) +
   sezioni generate Decisioni/Goal/Piani/Fix/Sessioni (note con `progetto`/`project` = progetto, o file di sessione col nome), `## Chat recenti` (max 12),
   `## Note del vault usate` (top 15 per conteggio d'uso, `MemoryProjectEntry.vaultNotes`, top 40). Omonimi → `<Nome> (<4 hex dell'hash della radice>)`.
 - Il campo `aggiornato:` cambia solo quando cambia il contenuto (un nuovo giorno da solo non riscrive nulla): Obsidian Sync non vede riscritture inutili.
@@ -647,7 +661,7 @@ fatto cancellato (solo se l'id era nella nota scritta dall'app: un fatto nato do
 riga spostata dal gruppo modello in `Dette da te`/`Verificate` → `user`; nuova riga `- testo` senza id → nuovo fatto `user` (categoria dal prefisso `**[cat]**`
 se valido, altrimenti `preference` in Preferenze e `fact` in un hub). Righe che non sono bullet `- ` sono ignorate. **Sicurezza:** file vuoto o con un heading
 atteso mancante (troncato / sync a metà) → non si cancella né aggiunge nulla e il file non viene sovrascritto finché non torna valido.
-Le note dell'utente non vengono mai toccate; `Fixes/`, `Decisions/` restano create-only e `Sessions/` append-only.
+Le note dell'utente non vengono mai toccate; `Fixes/`, `Decisions/` restano create-only (unica eccezione: la riparazione dei link rotti, §6.7) e `Sessions/` append-only.
 
 ### 6.12 Piani e goal come note, /approve dalla nota, controllo percorsi, "Apri in Obsidian" (`vault/work-notes.ts`, `agent/plan-paths.ts`, `vault/obsidian-open.ts`)
 **Nota del piano.** Dopo un turno `/plan` riuscito, se il vault è scrivibile, `savePlanNote` crea (create-esclusivo, `-2`, `-3` se il nome esiste)

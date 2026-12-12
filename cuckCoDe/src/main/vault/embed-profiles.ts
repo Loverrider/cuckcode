@@ -7,7 +7,12 @@ export interface SemanticProfile extends EmbedModelProfile {
   minCosine: number;
 }
 
-export const DEFAULT_EMBED_MODEL = 'embeddinggemma-300M-Q8_0.gguf';
+// Measured on the real vault (437 notes, 3166 sections, 40 questions; scripts/eval, 12/12/2026): BM25 alone recall@5 95%,
+// MRR 0.82. Hybrid with Qwen3-Embedding-0.6B: recall@5 95%, MRR 0.85 (paraphrases 0.71 -> 0.77), 1.2 GB RAM, 84 ms/query.
+// Hybrid with EmbeddingGemma-300M: recall@5 93% (one target BM25 found is lost), MRR 0.83, 0.76 GB, 24 ms/query.
+// Qwen3 is the default because it never made retrieval worse; semantic search stays off by default (vaultSemantic)
+// because recall@5 did not improve over BM25 on this vault.
+export const DEFAULT_EMBED_MODEL = 'Qwen3-Embedding-0.6B-Q8_0.gguf';
 
 export const EMBED_PROFILES: Readonly<Record<string, SemanticProfile>> = {
   'embeddinggemma-300M-Q8_0.gguf': {
@@ -16,7 +21,7 @@ export const EMBED_PROFILES: Readonly<Record<string, SemanticProfile>> = {
     queryPrefix: 'task: search result | query: ',
     docPrefix: 'title: none | text: ',
     maxChars: 2000,
-    minCosine: 0,
+    minCosine: 0.35, // highest floor that kept 100% of the 40 targets (drops 5% of the wrong top-5 notes)
   },
   'Qwen3-Embedding-0.6B-Q8_0.gguf': {
     id: 'Qwen3-Embedding-0.6B-Q8_0',
@@ -24,7 +29,7 @@ export const EMBED_PROFILES: Readonly<Record<string, SemanticProfile>> = {
     queryPrefix: 'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ',
     docPrefix: '',
     maxChars: 2000,
-    minCosine: 0,
+    minCosine: 0.4, // highest floor that kept 100% of the 40 targets (drops 2% of the wrong top-5 notes)
   },
 };
 

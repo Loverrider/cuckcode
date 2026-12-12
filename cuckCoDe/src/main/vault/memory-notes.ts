@@ -181,6 +181,21 @@ export function noteBelongsToProject(fm: Frontmatter, name: string, hubName: str
   return false;
 }
 
+/** "How to verify this project": commands that passed in verified goals/fixes. Its own `##` section, so the read-back of
+ * "Memoria del progetto" never turns these lines into facts. */
+function renderVerifiedCommands(cmds: MemoryProjectEntry['verifiedCommands']): string[] {
+  if (!cmds?.length) return [];
+  const code = (c: string): string => (c.includes('`') ? `\`\` ${c} \`\`` : `\`${c}\``);
+  return [
+    '## Come si verifica',
+    '',
+    '> Comandi di test/build riusciti in goal chiusi con verifica o in fix verificate (fonte: verificato). Generato da cuckCoDe.',
+    '',
+    ...cmds.map((c) => `- ${code(squashLine(c.command, 200))} — ok ${new Date(c.at).toISOString().slice(0, 10)}`),
+    '',
+  ];
+}
+
 export function renderProjectHub(i: HubInput, index: NotesIndexView | null, date: string): string {
   const p = i.project;
   const ids = assignBlockIds(i.facts);
@@ -208,6 +223,7 @@ export function renderProjectHub(i: HubInput, index: NotesIndexView | null, date
     EDIT_HELP,
     '',
     ...renderGroups(i.facts, ids, 3),
+    ...renderVerifiedCommands(p.verifiedCommands),
     ...section('Decisioni', 'Decisions', byFm),
     ...section('Goal', 'Goals', byFm),
     ...section('Piani', 'Plans', byFm),

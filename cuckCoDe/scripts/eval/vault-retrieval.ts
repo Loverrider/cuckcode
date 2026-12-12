@@ -102,7 +102,7 @@ async function main(): Promise<void> {
   try {
     const client = new EmbeddingClient(st.baseUrl, { timeoutMs: 300_000 });
     const name = storeName(fs.realpathSync(vault), profile.id);
-    const store = EmbeddingStore.load(cacheDir, name, profile.id);
+    const store = await EmbeddingStore.load(cacheDir, name, profile.id);
     const tEmb = Date.now();
     let lastLog = 0;
     const sync = await syncStore(store, sections, client, profile, {

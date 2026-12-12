@@ -99,13 +99,15 @@ async function until(cond: () => boolean, ms = 4000): Promise<void> {
 }
 
 const QWEN = 'C:\\fake\\QWEN4';
+// The lifecycle tests pin EmbeddingGemma: its prompts are non-empty on both sides, so the prefix checks stay strict.
+const GEMMA = 'embeddinggemma-300M-Q8_0.gguf';
 const floor = (minCosine: number) => (file: string): SemanticProfile | null => {
   const p = embedProfileFor(file);
   return p ? { ...p, minCosine } : null;
 };
 
 function make(over: Partial<SemanticIndexOptions> = {}, settings: Partial<Pick<Settings, 'vaultSemantic' | 'vaultEmbedModel'>> = {}, storeDir = newDir()) {
-  const cfg = { vaultSemantic: true, vaultEmbedModel: DEFAULT_EMBED_MODEL, ...settings };
+  const cfg = { vaultSemantic: true, vaultEmbedModel: GEMMA, ...settings };
   const state = { busy: false };
   const statuses: VaultSemanticStatus[] = [];
   const servers: FakeServer[] = [];
@@ -132,6 +134,13 @@ function make(over: Partial<SemanticIndexOptions> = {}, settings: Partial<Pick<S
 
 // ---------------------------------------------------------------- SemanticIndex
 describe('SemanticIndex lifecycle and status', () => {
+  it('the default model is a registered profile with a calibrated relevance floor (never 0 = everything passes)', () => {
+    const p = embedProfileFor(DEFAULT_EMBED_MODEL);
+    expect(p).not.toBeNull();
+    expect(p!.minCosine).toBeGreaterThan(0);
+    expect(embedProfileFor(GEMMA)!.minCosine).toBeGreaterThan(0);
+  });
+
   it('starts the managed server with the model + exe under the QWEN4 root, indexes, reports starting -> indexing -> ready', async () => {
     const fx = newVault();
     const index = await VaultIndex.build(fx.root);
@@ -140,15 +149,15 @@ describe('SemanticIndex lifecycle and status', () => {
     expect(servers).toHaveLength(1);
     expect(servers[0].opts).toMatchObject({ port: 8091, threads: 2 });
     expect(servers[0].opts.exePath).toBe(path.join(QWEN, 'llama.cpp', 'llama-server.exe'));
-    expect(servers[0].opts.modelPath).toBe(path.join(QWEN, 'models', 'embed', DEFAULT_EMBED_MODEL));
+    expect(servers[0].opts.modelPath).toBe(path.join(QWEN, 'models', 'embed', GEMMA));
     expect(servers[0].opts.profile.pooling).toBe('mean');
     const expected = semanticSections(index).length;
     expect(statuses.map((s) => s.state)[0]).toBe('starting');
     expect(statuses.at(-1)?.state).toBe('ready');
     expect(statuses.every((s, i) => i === 0 || i === statuses.length - 1 || s.state === 'indexing')).toBe(true);
-    expect(statuses[0]).toEqual({ state: 'starting', model: DEFAULT_EMBED_MODEL });
+    expect(statuses[0]).toEqual({ state: 'starting', model: GEMMA });
     expect(statuses.some((s) => s.state === 'indexing' && s.total === expected && s.done === expected)).toBe(true);
-    expect(si.getStatus()).toEqual({ state: 'ready', model: DEFAULT_EMBED_MODEL, sections: expected });
+    expect(si.getStatus()).toEqual({ state: 'ready', model: GEMMA, sections: expected });
     // _cuckCoDe/ is never embedded; documents carry the model's docPrefix and `${title} — ${heading}` header
     const texts = calls.flat();
     expect(texts).toHaveLength(expected);
@@ -245,7 +254,7 @@ describe('SemanticIndex lifecycle and status', () => {
     await first.si.attach(index);
     const embedded = calls.flat().length;
     expect(embedded).toBeGreaterThan(5);
-    const profile = embedProfileFor(DEFAULT_EMBED_MODEL)!;
+    const profile = embedProfileFor(GEMMA)!;
     const name = storeName(fs.realpathSync.native(fx.root), profile.id);
     expect(fs.existsSync(path.join(storeDir, `${name}.json`))).toBe(true);
     expect((await EmbeddingStore.load(storeDir, name, profile.id)).size).toBe(semanticSections(index).length);

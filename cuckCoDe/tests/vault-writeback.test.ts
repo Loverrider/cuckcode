@@ -116,18 +116,22 @@ describe('write confinement', () => {
 });
 
 describe('drafts', () => {
-  it('Fix draft: frontmatter round-trips through parseFrontmatter, merged edits, wikilinks', () => {
+  it('Fix draft: frontmatter round-trips through parseFrontmatter, merged edits, path-form wikilinks', () => {
     const d = buildFixDraft({
       fixed: fixed(),
       rootCause: 'tipo "errato": annotazione\ncon newline',
       verifiedFix: 'cambiato in number',
       project: 'cuckCoDe',
       stack: ['typescript', 'react'],
-      linkTitles: ['Gestione Errori TypeScript', 'Contrasto Colori'],
+      linkNotes: [
+        { path: 'Programmazione/Gestione Errori TypeScript.md', title: 'Gestione Errori TypeScript' },
+        { path: 'Web Excellence/Contrasto Colori.md', title: 'Contrasto Colori' },
+        { path: 'Web Excellence/Contrasto Colori.md', title: 'doppione' },
+      ],
       now: new Date('2026-03-04T10:00:00Z'),
     });
     expect(d).toMatchObject({ category: 'Fixes', source: 'error-fixed', savedPath: null });
-    expect(d.links).toEqual(['[[Gestione Errori TypeScript]]', '[[Contrasto Colori]]']);
+    expect(d.links).toEqual(['[[Programmazione/Gestione Errori TypeScript|Gestione Errori TypeScript]]', '[[Web Excellence/Contrasto Colori|Contrasto Colori]]']);
     const { data } = parseFrontmatter(d.content);
     expect(fmString(data, 'type')).toBe('fix');
     expect(fmString(data, 'error_key')).toBe(fixed().signature.key);
@@ -161,7 +165,7 @@ describe('drafts', () => {
       files: [{ file: 'src/x.ts', added: 3, deleted: 1 }],
       verifications: ['npm test'],
       project: 'p',
-      linkTitles: [],
+      linkNotes: [],
     });
     expect(d.category).toBe('Decisions');
     expect(d.content).toContain('- [x] Prima');
@@ -176,7 +180,7 @@ describe('drafts', () => {
       category: 'Fixes',
       title: 'Idea',
       content: '---\ntype: fix\nerror_key: deadbeefdead\nroot_cause: falso\n---\nTesto vero',
-      links: ['Contrasto Colori'],
+      linkNotes: [],
       project: 'p',
     });
     const { data } = parseFrontmatter(d.content);
@@ -189,7 +193,7 @@ describe('drafts', () => {
   it('saveLessonDraft writes to _cuckCoDe/<category>/ with a dated slug and sets nothing else', async () => {
     const f = fresh();
     const before = manualSnapshot(f.root);
-    const d = buildFixDraft({ fixed: fixed(), rootCause: 'a', verifiedFix: 'b', project: 'p', stack: [], linkTitles: [], now: new Date('2026-03-04T10:00:00Z') });
+    const d = buildFixDraft({ fixed: fixed(), rootCause: 'a', verifiedFix: 'b', project: 'p', stack: [], linkNotes: [], now: new Date('2026-03-04T10:00:00Z') });
     const rel = await saveLessonDraft(f.root, d);
     expect(rel).toMatch(/^_cuckCoDe\/Fixes\/\d{4}-\d{2}-\d{2}-fix-.*\.md$/);
     expect(f.read(rel)).toBe(d.content);

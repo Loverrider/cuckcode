@@ -38,7 +38,7 @@ flowchart LR
 | Loop agente | Ciclo con tool per file, ricerca, git e comandi; scritture e comandi richiedono approvazione, salvo auto-approvazione attiva. |
 | `/goal` | Modalità autonoma lunga: piano, checklist, implementazione, test, poi auto-audit obbligatorio prima di fermarsi. |
 | Git worktree | Crea, cambia e rimuove branch `git worktree` (`cuck/<nome>`) dalla UI per isolare il lavoro dell'agente. |
-| Vault Brain | Indicizza un vault Markdown in stile Obsidian (BM25 più grafo dei link) e inietta nel prompt una piccola quantità di note rilevanti, con budget. Le note manuali sono in sola lettura; il write-back va solo in `_cuckCoDe/`. |
+| Vault Brain | Indicizza un vault Markdown in stile Obsidian (BM25 più grafo dei link, ricerca ibrida opzionale con embedding locali) e inietta nel prompt una piccola quantità di note rilevanti, con budget. Le note manuali non vengono mai modificate: memoria, hub di progetto (con i comandi che hanno verificato ogni progetto), piani, report dei goal, fix e decisioni verificate sono scritti come note collegate solo in `_cuckCoDe/`, con un livello di fiducia (utente / verificato / modello), e le modifiche fatte in Obsidian vengono rilette. |
 | Memoria a lungo termine | Salva automaticamente fix verificati (`FAIL → edit → PASS`), vincoli utente e riepiloghi cross-chat (`memory_search`, `memory_read_chat`), più Working Memory di sessione e checklist `update_todo` resiliente con ripresa `"continua"`. |
 | Dettatura vocale offline | Dettatura dal microfono trascritta in locale con `whisper.cpp` su CPU, poi ripulita dal modello locale. |
 | Beast Mode | Elenca le app in esecuzione, lascia che il modello locale preselezioni quelle non necessarie e le chiude solo dopo la tua conferma, per liberare RAM e VRAM. |

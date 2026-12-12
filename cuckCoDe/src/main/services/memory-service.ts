@@ -19,7 +19,7 @@ import type {
 } from '../../shared/types';
 import { detectStackTerms } from '../vault/areas';
 import { tokenize } from '../vault/bm25';
-import { errorSignature, jaccard, JACCARD_THRESHOLD } from '../vault/error-memory';
+import { commandCore, errorSignature, isVerificationCommand, jaccard, JACCARD_THRESHOLD, normalizeCommandForm } from '../vault/error-memory';
 import { assignHubNames, isMemoryCategory, MEMORY_CATEGORIES, sourceOf } from '../vault/memory-notes';
 import { isValidChatId, normalizeProjectKey, projectDirName, sameProject, type ChatFile } from './chat-store';
 
@@ -32,6 +32,7 @@ const MAX_SUMMARY_CHARS = 520;
 const MAX_READ_CHAT_CHARS = 8500;
 const DEDUP_JACCARD_THRESHOLD = 0.72;
 const MAX_VAULT_NOTES = 40;
+const MAX_VERIFIED_COMMANDS = 6;
 const STALE_CHECK_MS = 3000;
 const MODEL_FACT_LABEL = '[da verificare — controlla nel codice prima di usarlo]';
 const SOURCE_RANK: Record<MemorySource, number> = { user: 0, verified: 1, model: 2 };
@@ -109,6 +110,15 @@ function cleanVaultNotes(v: unknown): Record<string, number> | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
   const entries = Object.entries(v as Record<string, unknown>).filter(([k, n]) => k.length > 0 && typeof n === 'number' && Number.isFinite(n) && n > 0);
   return entries.length ? Object.fromEntries(entries.slice(0, MAX_VAULT_NOTES)) as Record<string, number> : undefined;
+}
+
+function cleanVerifiedCommands(v: unknown): Array<{ command: string; at: number }> | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v
+    .filter((c): c is { command: string; at: number } => !!c && typeof c.command === 'string' && c.command.length > 0 && c.command.length <= 200 && typeof c.at === 'number' && Number.isFinite(c.at))
+    .slice(0, MAX_VERIFIED_COMMANDS)
+    .map((c) => ({ command: c.command, at: c.at }));
+  return out.length ? out : undefined;
 }
 
 function cleanVaultRecords(v: unknown): Record<string, VaultNoteRecord> {
@@ -265,9 +275,10 @@ export class MemoryService {
               .filter((p) => p && typeof p.root === 'string')
               .slice(0, MAX_PROJECTS)
               .map((p) => {
-                const { vaultNotes: _drop, ...rest } = p;
+                const { vaultNotes: _drop, verifiedCommands: _dropCmds, ...rest } = p;
                 const vaultNotes = cleanVaultNotes(p.vaultNotes);
-                return { ...rest, ...(vaultNotes ? { vaultNotes } : {}) };
+                const verifiedCommands = cleanVerifiedCommands(p.verifiedCommands);
+                return { ...rest, ...(vaultNotes ? { vaultNotes } : {}), ...(verifiedCommands ? { verifiedCommands } : {}) };
               })
           : [],
         chats: Array.isArray(raw.chats) ? raw.chats.filter((c) => c && typeof c.chatId === 'string').slice(0, MAX_CHATS) : [],
@@ -284,7 +295,13 @@ export class MemoryService {
       vaultMirrorPath: this.lastMirrorPath,
       updatedAt: this.data.updatedAt,
       facts: this.data.facts.map((f) => ({ ...f })),
-      projects: this.data.projects.map((p) => ({ ...p, stack: [...p.stack], keyFiles: [...p.keyFiles], ...(p.vaultNotes ? { vaultNotes: { ...p.vaultNotes } } : {}) })),
+      projects: this.data.projects.map((p) => ({
+        ...p,
+        stack: [...p.stack],
+        keyFiles: [...p.keyFiles],
+        ...(p.vaultNotes ? { vaultNotes: { ...p.vaultNotes } } : {}),
+        ...(p.verifiedCommands ? { verifiedCommands: p.verifiedCommands.map((c) => ({ ...c })) } : {}),
+      })),
       chats: this.data.chats.map((c) => ({ ...c, filesTouched: [...c.filesTouched] })),
     };
   }
@@ -606,7 +623,8 @@ export class MemoryService {
   buildPromptBlock(activeProjectRoot: string | null, currentChatId?: string | null): string {
     this.refreshStaleness(activeProjectRoot, false);
     const { globalFacts, projectFacts, recentProjectChats, otherProjects } = this.basePromptSelection(activeProjectRoot, currentChatId);
-    if (!globalFacts.length && !projectFacts.length && !recentProjectChats.length && !otherProjects.length) return '';
+    const verified = activeProjectRoot ? (this.data.projects.find((p) => sameProject(p.root, activeProjectRoot))?.verifiedCommands ?? []) : [];
+    if (!globalFacts.length && !projectFacts.length && !recentProjectChats.length && !otherProjects.length && !verified.length) return '';
 
     const lines: string[] = [
       '<agent_memory>',
@@ -622,6 +640,10 @@ export class MemoryService {
         const files = f.files?.length ? ` (file: ${f.files.slice(0, 3).join(', ')})` : '';
         lines.push(`- ${this.factPrefix(f)}[${f.category}] ${f.text}${files}`);
       }
+    }
+    if (verified.length) {
+      // the project's own checks, seen passing: the model verifies with these instead of guessing a command
+      lines.push(`Comandi di verifica già riusciti in questo progetto: ${verified.slice(0, 4).map((c) => `\`${c.command}\``).join(', ')}`);
     }
     if (recentProjectChats.length) {
       lines.push('Chat recenti in questo progetto (puoi aprire i dettagli con `memory_read_chat`):');
@@ -954,6 +976,32 @@ export class MemoryService {
     }
     if (changed) await this.persist();
     return changed;
+  }
+
+  /**
+   * Remembers the test/build commands that passed in a verified goal or fix (other commands are ignored), shown in the
+   * project hub as "Come si verifica": `cd <dir>;` and output filters dropped, one entry per command form, newest first.
+   * Returns true when the list changed.
+   */
+  async recordVerifiedCommands(projectRoot: string | null, commands: readonly string[], at = Date.now()): Promise<boolean> {
+    if (!projectRoot) return false;
+    const proj = this.data.projects.find((x) => sameProject(x.root, projectRoot));
+    if (!proj) return false;
+    const fresh = [...commands].reverse().filter(isVerificationCommand).map((c) => commandCore(c));
+    if (fresh.length === 0) return false;
+    const seen = new Set<string>();
+    const next: Array<{ command: string; at: number }> = [];
+    for (const c of [...fresh.map((command) => ({ command, at })), ...(proj.verifiedCommands ?? [])]) {
+      const form = normalizeCommandForm(c.command);
+      if (seen.has(form)) continue;
+      seen.add(form);
+      next.push(c);
+    }
+    const kept = next.slice(0, MAX_VERIFIED_COMMANDS);
+    if (JSON.stringify(kept) === JSON.stringify(proj.verifiedCommands ?? [])) return false;
+    proj.verifiedCommands = kept;
+    await this.persist();
+    return true;
   }
 
   /** Counts a use of Vault notes (never `_cuckCoDe/`) for the project; written by the next debounced Vault sync, not immediately. */

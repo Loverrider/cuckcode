@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { LessonCategory, LessonDraft, TodoItem, VaultTurnContext } from '../../shared/types';
 import type { ChatMessage } from '../agent/chat-types';
 import type { FixedEvent } from './error-memory';
-import { MEMORY_PROJECTS_DIR, slugify, writeNewNote, type LessonDir } from './vault-paths';
+import { pathLink } from './memory-notes';
+import { MEMORY_PROJECTS_DIR, isInWriteDir, slugify, writeNewNote, type LessonDir } from './vault-paths';
 
 export const FIX_SUMMARY_MARKER = 'SCHEDA FIX';
 
@@ -25,18 +26,40 @@ export function dateStamp(d: Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-export function wikilinks(titles: readonly string[]): string[] {
-  return [...new Set(titles.map((t) => t.replace(/[[\]|#]/g, '').trim()).filter(Boolean))].map((t) => `[[${t}]]`);
+/** A vault note a lesson links to: vault-relative path (resolved, existing) + display title. */
+export interface LinkNote {
+  path: string;
+  title: string;
 }
 
-/** Titles of the notes injected in a turn (rules/errors excluded), deduplicated. */
-export function linkTitlesFromTurn(turn: VaultTurnContext | null, max = 8): string[] {
-  if (!turn) return [];
+/** Path-form wikilinks (`[[dir/Note|Title]]`), deduplicated by path: they never break on duplicate or renamed titles. */
+export function noteLinks(notes: readonly LinkNote[]): string[] {
+  const seen = new Set<string>();
   const out: string[] = [];
-  for (const i of turn.injections) {
-    if (i.channel === 'errors' || i.path === 'vault-context.cjs' || /^Regole /.test(i.title)) continue;
-    if (!out.includes(i.title)) out.push(i.title);
-    if (out.length >= max) break;
+  for (const n of notes) {
+    if (!n.path || seen.has(n.path)) continue;
+    seen.add(n.path);
+    out.push(pathLink(n.path, n.title));
+  }
+  return out;
+}
+
+/**
+ * Notes a Fix / Decision links to: only notes actually used — opened with vault_read, or cited by the user / the goal
+ * note (`spec` channel). Notes that BM25 merely injected are left out: on a real run an INI-parser fix got linked to
+ * "Database NoSQL", "Roblox DataStore" and "GraphQL" (shared words like key/section/value), false edges that mislead
+ * whoever reads the vault later. Also never rules, error-memory hits, the context script or `_cuckCoDe/` notes.
+ */
+export function linkNotesFromTurn(turn: VaultTurnContext | null, read: readonly LinkNote[] = [], max = 6): LinkNote[] {
+  const out: LinkNote[] = [];
+  const add = (n: LinkNote): void => {
+    if (out.length >= max || !/\.md$/i.test(n.path) || isInWriteDir(n.path) || out.some((o) => o.path === n.path)) return;
+    out.push(n);
+  };
+  for (const n of read) add(n);
+  for (const i of turn?.injections ?? []) {
+    if (i.channel !== 'spec' || i.path === 'vault-context.cjs' || /^Regole /.test(i.title)) continue;
+    add({ path: i.path, title: i.title });
   }
   return out;
 }
@@ -115,7 +138,7 @@ export interface FixDraftInput {
   project: string;
   stack: readonly string[];
   /** Titles of the notes injected in the turn. */
-  linkTitles: readonly string[];
+  linkNotes: readonly LinkNote[];
   /** Hub note base name (`_cuckCoDe/Projects/<hub>.md`); defaults to the project name. */
   projectHub?: string;
   now?: Date;
@@ -124,7 +147,7 @@ export interface FixDraftInput {
 export function buildFixDraft(i: FixDraftInput): LessonDraft {
   const now = i.now ?? new Date();
   const files = mergeEdits(i.fixed.edits);
-  const links = wikilinks(i.linkTitles);
+  const links = noteLinks(i.linkNotes);
   const short = i.fixed.signature.text.split(' | ')[0].slice(0, 70);
   const title = `Fix ${short}`;
   const fm = buildFrontmatter([
@@ -169,7 +192,7 @@ export interface DecisionDraftInput {
   files: ReadonlyArray<{ file: string; added: number; deleted: number }>;
   verifications: readonly string[];
   project: string;
-  linkTitles: readonly string[];
+  linkNotes: readonly LinkNote[];
   /** Hub note base name (`_cuckCoDe/Projects/<hub>.md`); defaults to the project name. */
   projectHub?: string;
   now?: Date;
@@ -177,7 +200,7 @@ export interface DecisionDraftInput {
 
 export function buildDecisionDraft(i: DecisionDraftInput): LessonDraft {
   const now = i.now ?? new Date();
-  const links = wikilinks(i.linkTitles);
+  const links = noteLinks(i.linkNotes);
   const title = `Decisione ${i.goal.replace(/\s+/g, ' ').trim().slice(0, 70)}`;
   const fm = buildFrontmatter([
     ['type', 'decision'],
@@ -214,7 +237,8 @@ export interface ProposalInput {
   category: LessonCategory;
   title: string;
   content: string;
-  links: readonly string[];
+  /** Already resolved against the vault index by the caller: unresolvable (invented) titles never reach here. */
+  linkNotes: readonly LinkNote[];
   project: string;
   now?: Date;
 }
@@ -227,7 +251,7 @@ export function stripFrontmatter(text: string): string {
 export function buildProposalDraft(i: ProposalInput): LessonDraft {
   const now = i.now ?? new Date();
   const title = i.title.replace(/\s+/g, ' ').trim().slice(0, 120) || 'Nota proposta';
-  const links = wikilinks(i.links);
+  const links = noteLinks(i.linkNotes);
   const fm = buildFrontmatter([
     ['type', 'proposal'],
     ['category', i.category],

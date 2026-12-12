@@ -25,12 +25,13 @@ import { ContextScript, findContextScript, type ContextBrief, type ScriptRunner 
 import { errorSignature, formatErrorMatch, lookupError, type ErrorMatch, type ErrorSignature } from './error-memory';
 import { buildInjection, clampBudget, WEB_FALLBACK_RULES } from './injector';
 import { SKIP_DIRS, VaultIndex } from './indexer';
+import { repairLessonLinks } from './link-repair';
 import { archiveCompaction, type ArchiveMeta, type ArchiveResult } from './lossless';
 import { extractWikilinks, isModelProposal, parseFrontmatter } from './markdown';
 import { rankSections } from './ranker';
 import { SemanticIndex, type SemanticHit, type SemanticIndexOptions } from './semantic-index';
 import { isInWriteDir, isManagedNotePath, isVaultApproved, resolveInVault, vaultRelative, writeManagedNote, writeNewNote } from './vault-paths';
-import { buildProposalDraft, linkTitlesFromTurn, saveLessonDraft } from './writeback';
+import { buildProposalDraft, linkNotesFromTurn, saveLessonDraft, type LinkNote } from './writeback';
 
 const DECLARATION_FILES = ['CLAUDE.md', 'AGENTS.md', 'GEMINI.md'] as const;
 const DECLARATION_RE =
@@ -315,6 +316,8 @@ export class VaultService {
         semantic: { state: 'off' },
       };
       this.startWatcher(choice.path);
+      // lesson notes written by older versions may hold [[links]] to notes that do not exist: fixed once, best effort
+      if (writable) void repairLessonLinks(choice.path, index).catch(() => undefined);
     } catch (err) {
       this.index = null;
       this.scriptPath = null;
@@ -762,13 +765,28 @@ export class VaultService {
     const content = typeof args.content === 'string' ? args.content : '';
     if (!title) throw new Error('title mancante.');
     if (!content.trim()) throw new Error('content mancante.');
-    const links = Array.isArray(args.links) ? args.links.filter((l): l is string => typeof l === 'string').slice(0, 12) : [];
-    return this.addLesson(buildProposalDraft({ category, title, content, links, project }));
+    const titles = Array.isArray(args.links) ? args.links.filter((l): l is string => typeof l === 'string').slice(0, 12) : [];
+    return this.addLesson(buildProposalDraft({ category, title, content, linkNotes: this.resolveLinkTitles(titles), project }));
   }
 
-  /** Draft links from the notes injected in the latest turn. */
-  currentLinkTitles(): string[] {
-    return linkTitlesFromTurn(this.lastTurn);
+  /** Draft links: notes opened with vault_read, then the ones injected in the latest turn; only notes that exist in the index. */
+  currentLinkNotes(): LinkNote[] {
+    const notes = this.index?.notes;
+    if (!notes) return [];
+    return linkNotesFromTurn(this.lastTurn, this.readLogNotes()).filter((n) => notes.has(n.path));
+  }
+
+  /** Note titles given by the model -> existing notes (Obsidian resolution); invented titles are dropped, never linked. */
+  private resolveLinkTitles(titles: readonly string[]): LinkNote[] {
+    const index = this.index;
+    if (!index) return [];
+    const out: LinkNote[] = [];
+    for (const t of titles) {
+      const rel = index.resolveLink(t.replace(/[[\]]/g, '').split('|')[0].split('#')[0]);
+      const note = rel ? index.notes.get(rel) : undefined;
+      if (rel && note) out.push({ path: rel, title: note.title });
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ lossless archive

@@ -2198,6 +2198,8 @@ export class AgentRunner {
           source: 'verified', // only reached with finalPhase === 'done': auto-audit + Fresh-Eyes gate accepted the goal
         })
         .catch(() => undefined);
+      // the test/build commands of an accepted goal become the hub's "Come si verifica" (other commands are ignored)
+      void this.opts.memory.recordVerifiedCommands(this.projectKey(), verifications).catch(() => false);
       this.workingMemory.recordLearnedFact('decision', text);
     }
     const vault = this.opts.vault;
@@ -2211,7 +2213,7 @@ export class AgentRunner {
           verifications,
           project: this.projectName(),
           projectHub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
-          linkTitles: vault.currentLinkTitles(),
+          linkNotes: vault.currentLinkNotes(),
         }),
       );
     } catch {
@@ -2257,6 +2259,7 @@ export class AgentRunner {
           sourceChatId: this.chat.id,
         });
         this.workingMemory.recordLearnedFact('fix', saved.text);
+        await memory.recordVerifiedCommands(this.projectKey(), [fixed.command]).catch(() => false);
       } catch {
         /* persistent memory write is best effort */
       }
@@ -2272,7 +2275,7 @@ export class AgentRunner {
           project: this.projectName(),
           projectHub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
           stack,
-          linkTitles: vault.currentLinkTitles(),
+          linkNotes: vault.currentLinkNotes(),
         }),
       );
     } catch {

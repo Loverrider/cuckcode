@@ -300,7 +300,7 @@ describe('/goal -> note in _cuckCoDe/Goals', () => {
     const planRel = await plan(h);
     const goal = h.runner.submit(`/goal [[goal]] crea goal.txt seguendo [[${planRel.replace(/\.md$/, '')}|il piano]] e [[_cuckCoDe/Plans/2026-01-01-inesistente]]`);
     await waitFor(() => h.runner.getState().running);
-    h.vault!.addLesson(buildProposalDraft({ category: 'Fixes', title: 'Fix durante il goal', content: 'corretto', links: [], project: 'ws' }));
+    h.vault!.addLesson(buildProposalDraft({ category: 'Fixes', title: 'Fix durante il goal', content: 'corretto', linkNotes: [], project: 'ws' }));
     await goal;
     const [file] = goalNotes(fx);
     const body = parseFrontmatter(fx.read(`_cuckCoDe/Goals/${file}`)).body;

@@ -121,18 +121,18 @@ describe('draft provenance', () => {
   });
 
   it('proposals say fonte: modello; fixes and decisions say fonte: verificato and link their project hub', () => {
-    const p = buildProposalDraft({ category: 'Fixes', title: 'Idea', content: 'testo', links: [], project: 'App' });
+    const p = buildProposalDraft({ category: 'Fixes', title: 'Idea', content: 'testo', linkNotes: [], project: 'App' });
     expect(fmString(parseFrontmatter(p.content).data, 'fonte')).toBe('modello');
     expect(fmString(parseFrontmatter(p.content).data, 'type')).toBe('proposal');
 
-    const fx = buildFixDraft({ fixed: fixedEvent(), rootCause: 'a', verifiedFix: 'b', project: 'App', projectHub: 'App (ab12)', stack: [], linkTitles: [] });
+    const fx = buildFixDraft({ fixed: fixedEvent(), rootCause: 'a', verifiedFix: 'b', project: 'App', projectHub: 'App (ab12)', stack: [], linkNotes: [] });
     const fm = parseFrontmatter(fx.content).data;
     expect(fmString(fm, 'fonte')).toBe('verificato');
     expect(fmString(fm, 'progetto')).toBe('[[_cuckCoDe/Projects/App (ab12)|App]]');
     expect(fmList(fm, 'tags')).toEqual(['cuckcode', 'cuckcode/fix']);
     expect(fmString(fm, 'project')).toBe('App'); // legacy field kept
 
-    const dc = buildDecisionDraft({ goal: 'Fai X', todos: [], files: [], verifications: [], project: 'App', linkTitles: [] });
+    const dc = buildDecisionDraft({ goal: 'Fai X', todos: [], files: [], verifications: [], project: 'App', linkNotes: [] });
     const dm = parseFrontmatter(dc.content).data;
     expect(fmString(dm, 'fonte')).toBe('verificato');
     expect(fmString(dm, 'progetto')).toBe('[[_cuckCoDe/Projects/App|App]]');

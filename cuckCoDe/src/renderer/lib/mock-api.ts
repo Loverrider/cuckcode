@@ -429,7 +429,7 @@ export function createMockApi(): CuckApi {
     vaultContextScriptApproved: [VAULT_PATH],
     vaultBudgetTokens: 2400,
     vaultSemantic: false,
-    vaultEmbedModel: 'embeddinggemma-300M-Q8_0.gguf',
+    vaultEmbedModel: 'Qwen3-Embedding-0.6B-Q8_0.gguf',
     projects: [MAIN_PATH, SITE_PATH, BACKUP_PATH],
     collapsedProjects: [BACKUP_PATH],
     lastChat: { projectRoot: MAIN_PATH, chatId: 'chat-demo-1' },

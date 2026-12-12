@@ -177,6 +177,11 @@ export function stripLeadingCd(command: string): string {
  * cleared the earlier failures and the morning report listed fixed errors as unresolved.
  */
 export function normalizeCommandForm(cmd: string): string {
+  return commandCore(cmd).toLowerCase();
+}
+
+/** The command without a leading `cd <dir>;` and trailing output-only filters/redirections, original case kept. */
+export function commandCore(cmd: string): string {
   const flat = cmd.replace(/\s+/g, ' ').trim();
   let c = stripLeadingCd(flat);
   for (let i = 0; i < 6; i++) {
@@ -184,7 +189,30 @@ export function normalizeCommandForm(cmd: string): string {
     if (next === c) break;
     c = next;
   }
-  return (c || flat).toLowerCase();
+  return c || flat;
+}
+
+// Test / build / typecheck / lint runners of the stacks the agent works in (Node, Python, Rust, Go, .NET, Roblox, scripts).
+const VERIFY_RE = new RegExp(
+  [
+    String.raw`\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+(?:test|build|typecheck|type-check|lint|verify|check|e2e)\b`,
+    String.raw`\b(?:npx|bunx|pnpm\s+exec)\s+(?:vitest|jest|tsc|eslint|playwright\s+test)\b`,
+    String.raw`^(?:vitest|jest|tsc|eslint|pytest|mypy|ruff\s+check|selene)\b`,
+    String.raw`\bnode\s+--test\b`,
+    String.raw`\bpython3?(?:\.exe)?\s+-m\s+(?:pytest|unittest|mypy)\b`,
+    String.raw`\b(?:cargo|go)\s+(?:test|build|check|clippy|vet)\b`,
+    String.raw`\bdotnet(?:\.exe)?\s+(?:test|build)\b`,
+    String.raw`\bmsbuild(?:\.exe)?\s`,
+    String.raw`\brojo\s+build\b|\blune\s+run\s+test\b`,
+    String.raw`\bbuild\.(?:ps1|bat|cmd|sh)\b`,
+  ].join('|'),
+  'i',
+);
+
+/** true for a command that checks the project (tests, build, typecheck, lint): what the project hub lists as "how to verify". */
+export function isVerificationCommand(cmd: string): boolean {
+  const core = commandCore(cmd);
+  return core.length > 0 && core.length <= 200 && VERIFY_RE.test(core);
 }
 
 export interface FailureRecord {

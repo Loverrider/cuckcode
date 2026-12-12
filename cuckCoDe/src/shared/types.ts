@@ -608,6 +608,8 @@ export interface MemoryProjectEntry {
   lastActiveAt: number;
   /** Vault notes (vault-relative paths, never under _cuckCoDe/) used in this project -> use count (top 40 kept). */
   vaultNotes?: Record<string, number>;
+  /** Test/build commands that passed in a verified goal or fix, newest first (max 6): the hub's "Come si verifica". */
+  verifiedCommands?: Array<{ command: string; at: number }>;
 }
 
 export interface MemoryChatEntry {

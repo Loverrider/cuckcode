@@ -19,9 +19,9 @@ describe('semantic settings', () => {
   });
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  it('defaults: off, EmbeddingGemma', () => {
+  it('defaults: off, Qwen3-Embedding (the measured model that never lowered recall)', () => {
     expect(DEFAULT_SETTINGS.vaultSemantic).toBe(false);
-    expect(DEFAULT_SETTINGS.vaultEmbedModel).toBe('embeddinggemma-300M-Q8_0.gguf');
+    expect(DEFAULT_SETTINGS.vaultEmbedModel).toBe('Qwen3-Embedding-0.6B-Q8_0.gguf');
     const store = new SettingsStore(path.join(dir, 'a.json'));
     expect(store.get()).toMatchObject({ vaultSemantic: false, vaultEmbedModel: DEFAULT_EMBED_MODEL });
   });
@@ -53,9 +53,9 @@ describe('embedding profiles', () => {
   it('knows exactly the two models, with their pooling and prompt formats; unknown names are not guessed', () => {
     expect(Object.keys(EMBED_PROFILES).sort()).toEqual(['Qwen3-Embedding-0.6B-Q8_0.gguf', 'embeddinggemma-300M-Q8_0.gguf']);
     expect(embedProfileFor('embeddinggemma-300M-Q8_0.gguf')).toMatchObject({
-      pooling: 'mean', queryPrefix: 'task: search result | query: ', docPrefix: 'title: none | text: ', maxChars: 2000, minCosine: 0,
+      pooling: 'mean', queryPrefix: 'task: search result | query: ', docPrefix: 'title: none | text: ', maxChars: 2000, minCosine: 0.35,
     });
-    expect(embedProfileFor('Qwen3-Embedding-0.6B-Q8_0.gguf')).toMatchObject({ pooling: 'last', docPrefix: '', maxChars: 2000 });
+    expect(embedProfileFor('Qwen3-Embedding-0.6B-Q8_0.gguf')).toMatchObject({ pooling: 'last', docPrefix: '', maxChars: 2000, minCosine: 0.4 });
     expect(embedProfileFor('Qwen3-Embedding-0.6B-Q8_0.gguf')?.queryPrefix).toMatch(/^Instruct: .*\nQuery: $/s);
     expect(embedProfileFor('mystery.gguf')).toBeNull();
     expect(embedProfileFor('__proto__')).toBeNull();
