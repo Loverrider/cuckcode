@@ -105,7 +105,7 @@ describe('SessionWorkingMemory goal contract (requirements survive compaction, 0
     { title: 'Pannello di stato sopra il servizio reale', status: 'pending' },
   ];
 
-  it('renders the active goal and only the OPEN requirements at the top of the block and of the compaction notes', () => {
+  it('renders the active goal and only the OPEN requirements at the top of the working-memory block', () => {
     const wm = new SessionWorkingMemory();
     wm.recordEdit('src/net/adapter.c', 10, 0);
     wm.setGoalContract('integra driver, servizio di rete e pannello di stato', todos);
@@ -116,10 +116,7 @@ describe('SessionWorkingMemory goal contract (requirements survive compaction, 0
     expect(lines[2]).toBe('Requisiti ancora aperti: Servizio di rete collegato al driver · Pannello di stato sopra il servizio reale');
     expect(lines[3]).toMatch(/^File modificati in questa chat: src\/net\/adapter\.c/);
     expect(block).not.toContain('Lettura reale del buffer');
-    // the compaction summary carries the same anchor, so it survives every compaction of the context
-    const notes = wm.renderCompactionNotes();
-    expect(notes.split('\n')[0]).toContain('Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): integra driver');
-    expect(notes).toContain('Requisiti ancora aperti: Servizio di rete collegato al driver | Pannello di stato sopra il servizio reale');
+    // compaction no longer carries a second copy of the goal: the goal lives in the system prompt, the state block lists the checklist
   });
 
   it('clips the goal (450) and the open items (10 × 90 chars); updates on every checklist change', () => {
@@ -138,7 +135,8 @@ describe('SessionWorkingMemory goal contract (requirements survive compaction, 0
   it('is fully backward compatible without a contract; cleared by clearGoalContract/reset, preserved by hydrateFromUi', () => {
     const wm = new SessionWorkingMemory();
     expect(wm.renderPromptBlock()).toBe('');
-    expect(wm.renderCompactionNotes()).toBe('');
+    expect(wm.getFailedAttempts()).toEqual([]);
+    expect(wm.getEditedFiles()).toEqual([]);
     wm.setGoalContract('obiettivo', todos);
     wm.hydrateFromUi([]);
     expect(wm.renderPromptBlock()).toContain('Obiettivo /goal attivo');

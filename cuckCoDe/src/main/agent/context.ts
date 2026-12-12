@@ -140,60 +140,8 @@ export const SUMMARY_SYSTEM_PROMPT =
 export const SUMMARY_REQUEST_TEXT =
   'Genera ora il riassunto compatto dello stato di lavoro (obiettivo, decisioni, file toccati, stato checklist, prossimi passi).';
 
+/** Header of the summary message written before the deterministic state block existed (old saved chats still carry it). */
 export const SUMMARY_HEADER = '[RIEPILOGO DEL CONTESTO PRECEDENTE]';
-
-export function buildSummaryMessage(summary: string): ChatMessage {
-  return { role: 'user', content: `${SUMMARY_HEADER}\n${summary.trim()}` };
-}
-
-const LAST_COMMAND_LINE = 'Ultimo comando eseguito:';
-
-/**
- * /goal compaction state rebuilt by the program, without an LLM call. On a 32k window Qwen4 compacted ~every 2
- * tool rounds (37 LLM summaries in a 90-min /goal): each one re-processed the head as a separate conversation on
- * the single llama-server slot and generated up to 700 tokens (~35 s). The summary input was already clipped tool
- * outputs, so it mostly restated what the checklist, the goal pin and the working memory hold verbatim.
- */
-export function buildGoalCompactionSummary(head: readonly ChatMessage[], todos: readonly { title: string; status: string }[]): string {
-  const reads: string[] = [];
-  let lastCmd: { command: string; id: string } | null = null;
-  let lastNote = '';
-  let carriedCmd = '';
-  for (const m of head) {
-    if (m.role === 'user' && m.content.startsWith(SUMMARY_HEADER)) {
-      carriedCmd = m.content.split('\n').find((l) => l.startsWith(LAST_COMMAND_LINE)) ?? carriedCmd;
-      continue;
-    }
-    if (m.role !== 'assistant') continue;
-    if (m.content.trim()) lastNote = m.content.trim();
-    for (const c of m.tool_calls ?? []) {
-      let a: Record<string, unknown> = {};
-      try {
-        a = JSON.parse(c.function.arguments) as Record<string, unknown>;
-      } catch {
-        a = {};
-      }
-      if (c.function.name === 'read_file' && typeof a.path === 'string' && !reads.includes(a.path)) reads.push(a.path);
-      if (c.function.name === 'run_command' && typeof a.command === 'string') lastCmd = { command: a.command, id: c.id };
-    }
-  }
-  const done = todos.filter((t) => t.status === 'done').length;
-  const lines = ['Compattazione /goal: stato ricostruito dal programma (nessun riassunto del modello).'];
-  if (todos.length) lines.push(`Checklist (${done}/${todos.length} completati):`, ...todos.map((t) => `- [${t.status}] ${t.title}`));
-  if (reads.length) {
-    lines.push(
-      `File letti prima della compattazione: ${reads.slice(-12).join(', ')}. Il loro contenuto non è più nel contesto: se ti serve, rileggi solo le righe necessarie (read_file con start_line/end_line).`,
-    );
-  }
-  if (lastCmd) {
-    const out = head.find((m) => m.role === 'tool' && m.tool_call_id === lastCmd?.id)?.content ?? '';
-    lines.push(`${LAST_COMMAND_LINE} \`${truncateMiddle(lastCmd.command, 200)}\` → ${truncateMiddle(out.replace(/\s+\n/g, '\n'), 700) || '(nessun output)'}`);
-  } else if (carriedCmd) {
-    lines.push(carriedCmd);
-  }
-  if (lastNote) lines.push(`Ultima tua nota: ${truncateMiddle(lastNote, 600)}`);
-  return lines.join('\n');
-}
 
 /** Messages for the summarization request: head clipped so the request itself fits the context window. */
 export function buildSummaryRequest(head: readonly ChatMessage[], nCtx: number, calibration = 1, focus?: string | null): ChatMessage[] {

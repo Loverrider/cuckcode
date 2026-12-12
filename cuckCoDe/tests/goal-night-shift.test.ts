@@ -178,82 +178,99 @@ describe('/goal night shift', () => {
   describe('long goals survive compaction', () => {
     type Internals = {
       messages: Array<{ role: string; content: string; reasoning_content?: string; tool_calls?: unknown[] }>;
+      ui: unknown[];
+      lastVerification: { command: string; ok: boolean; timedOut: boolean; tail: string; editSeq: number } | null;
+      buildRequestMessages(): Array<{ role: string; content: string }>;
       compact(force: boolean, signal: AbortSignal): Promise<boolean>;
-      state: { goal: { text: string; phase: string } | null };
+      state: { goal: { text: string; phase: string; cycle?: number } | null; todos: Array<{ id: string; title: string; status: string }> };
     };
     const SPEC = `Implementa il motore. ${'Requisito di dettaglio numero tale con vincoli precisi. '.repeat(120)} REQUISITO-FINALE-ZETA: exit 2 su argomenti mancanti.`;
+    const stateBlock = (r: Internals) => r.messages.filter((m) => m.role === 'user' && m.content.startsWith('<stato_compito>'));
 
-    it('the full /goal specification is pinned verbatim at the top of the summary (and after a failed summary)', async () => {
+    it('the full /goal specification sits verbatim in the system prompt (also after a failed summary); the state block only points to it', async () => {
       for (const failSummary of [false, true]) {
         const h = make();
         script = (req) => (isSummaryCall(req) || !req.tools ? SUMMARY : { text: 'ok' });
         const r = h.runner as unknown as Internals;
-        r.state.goal = { text: SPEC, phase: 'working' } as Internals['state']['goal'];
+        r.state.goal = { text: SPEC, phase: 'working', cycle: 3 };
         r.messages = [{ role: 'user', content: SPEC }];
         for (let i = 0; i < 10; i++) {
           r.messages.push({ role: 'assistant', content: `passo ${i}` }, { role: 'user', content: `continua ${i}` });
         }
         if (failSummary) {
           h.serverUrl.value = DEAD_URL;
-          h.nCtx.value = 3000; // the fallback drop must remove the original spec message: the pin has to come back
+          h.nCtx.value = 3000; // the fallback drop must remove the original spec message: the goal must not depend on it
         }
         expect(await r.compact(true, new AbortController().signal)).toBe(true);
-        const pinned = r.messages.find((m) => m.role === 'user' && m.content.includes('[OBIETTIVO /GOAL'));
-        expect(pinned, failSummary ? 'pin after failed summary' : 'pin in summary').toBeDefined();
-        expect(pinned?.content).toContain('REQUISITO-FINALE-ZETA: exit 2 su argomenti mancanti.');
-        expect(pinned?.content).toContain(SPEC.slice(0, 300));
+        const system = r.buildRequestMessages()[0].content;
+        expect(system, failSummary ? 'system prompt after failed summary' : 'system prompt').toContain('OBIETTIVO DEL GOAL (verbatim, non perderlo mai):');
+        expect(system).toContain('REQUISITO-FINALE-ZETA: exit 2 su argomenti mancanti.');
+        expect(system).toContain(SPEC.slice(0, 300));
+        const blocks = stateBlock(r);
+        expect(blocks).toHaveLength(1);
+        expect(blocks[0].content).toContain('Obiettivo: vedi «OBIETTIVO DEL GOAL» nel prompt di sistema (ciclo 3, fase working)');
+        expect(blocks[0].content).not.toContain(SPEC.slice(0, 100)); // the goal text is not repeated in the history
         h.serverUrl.value = mock.url;
       }
     });
 
-    it('no pin once the goal is over', async () => {
+    it('no goal section and no stale objective once the goal is over', async () => {
       const h = make();
       script = () => SUMMARY;
       const r = h.runner as unknown as Internals;
-      r.state.goal = { text: SPEC, phase: 'done' } as Internals['state']['goal'];
+      r.state.goal = { text: SPEC, phase: 'done' };
       r.messages = [{ role: 'user', content: 'ciao' }];
       for (let i = 0; i < 10; i++) r.messages.push({ role: 'assistant', content: `r${i}` }, { role: 'user', content: `u${i}` });
       await r.compact(true, new AbortController().signal);
-      expect(r.messages.some((m) => m.content.includes('[OBIETTIVO /GOAL'))).toBe(false);
+      expect(r.buildRequestMessages()[0].content).not.toContain('OBIETTIVO DEL GOAL');
+      expect(r.messages.some((m) => m.content.includes('REQUISITO-FINALE-ZETA'))).toBe(false);
+      expect(stateBlock(r)[0].content).not.toContain('Obiettivo: vedi');
     });
 
-    it('during an active /goal the compaction state is rebuilt by the program, without an LLM summary call', async () => {
+    it('during an active /goal the compaction state is rebuilt from durable state by the program, without an LLM summary call', async () => {
       for (const phase of ['working', 'done'] as const) {
         const h = make();
         script = (req) => (isSummaryCall(req) || !req.tools ? SUMMARY : { text: 'ok' });
-        const r = h.runner as unknown as Internals & { state: { todos: Array<{ id: string; title: string; status: string }> } };
-        r.state.goal = { text: SPEC, phase } as Internals['state']['goal'];
+        const r = h.runner as unknown as Internals;
+        r.state.goal = { text: SPEC, phase, cycle: 2 };
         r.state.todos = [
           { id: '1', title: 'Parser delle formule', status: 'done' },
           { id: '2', title: 'CLI con exit code', status: 'pending' },
         ];
+        // durable state: the UI log and the runner's last real command (NOT the head messages, which are about to be archived)
+        const card = (tool: string, args: object, extra: object = {}) => ({ id: `c-${tool}`, kind: 'tool', ts: 1, tool, title: tool, args, status: 'done', output: '', durationMs: 1, mutating: false, filePath: null, ...extra });
+        r.ui = [
+          { id: 'u1', kind: 'user', ts: 1, text: `/goal ${SPEC}`, mode: 'goal' },
+          card('read_file', { path: 'src/parser.js' }),
+          { id: 'a1', kind: 'assistant', ts: 2, text: 'Mancano i casi CSV con virgolette.', reasoning: '', streaming: false, thinking: false, tokPerSec: null },
+        ];
+        r.lastVerification = { command: 'npm test', ok: false, timedOut: false, tail: 'TAP version 13\n# pass 30\n# fail 2', editSeq: 0 };
         const call = (id: string, name: string, args: object) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
         r.messages = [
           { role: 'user', content: SPEC },
-          { role: 'assistant', content: '', tool_calls: [call('c1', 'read_file', { path: 'src/parser.js' })] },
+          { role: 'assistant', content: '', tool_calls: [call('c1', 'read_file', { path: 'src/ALTRO.js' })] },
           { role: 'tool', content: '1: export function parse() {}', tool_call_id: 'c1', name: 'read_file' } as Internals['messages'][number],
-          { role: 'assistant', content: '', tool_calls: [call('c2', 'run_command', { command: 'npm test' })] },
-          { role: 'tool', content: 'TAP version 13\n# pass 30\n# fail 2', tool_call_id: 'c2', name: 'run_command' } as Internals['messages'][number],
-          { role: 'assistant', content: 'Mancano i casi CSV con virgolette.' },
+          { role: 'assistant', content: 'Nota che il modello ha scritto nel passato.' },
         ];
         for (let i = 0; i < 8; i++) r.messages.push({ role: 'user', content: `continua ${i}` }, { role: 'assistant', content: '' });
         const before = mock.requests.length;
         expect(await r.compact(true, new AbortController().signal)).toBe(true);
         const summaryCalls = mock.requests.slice(before).filter((q) => String(q.messages[0]?.content ?? '').includes('comprime lo stato')).length;
-        const summary = r.messages[0]?.content ?? '';
+        const block = stateBlock(r)[0]?.content ?? '';
         if (phase === 'done') {
           expect(summaryCalls, 'outside an active /goal the LLM summary is kept').toBe(1);
+          expect(block).toContain('Riassunto del modello (non verificato):');
           continue;
         }
         expect(summaryCalls).toBe(0);
-        expect(summary).toContain('REQUISITO-FINALE-ZETA'); // the pin stays on top
-        expect(summary).toContain('Compattazione /goal');
-        expect(summary).toContain('- [done] Parser delle formule');
-        expect(summary).toContain('- [pending] CLI con exit code');
-        expect(summary).toContain('src/parser.js');
-        expect(summary).toContain('`npm test`');
-        expect(summary).toContain('# fail 2');
-        expect(summary).toContain('Mancano i casi CSV con virgolette.');
+        expect(block).not.toContain('Riassunto del modello');
+        expect(block).toContain('- [1] done: Parser delle formule');
+        expect(block).toContain('- [2] pending: CLI con exit code');
+        expect(block).toContain('src/parser.js');
+        expect(block).not.toContain('src/ALTRO.js'); // never taken from the archived messages
+        expect(block).toContain('Ultima verifica: `npm test` → FAIL');
+        expect(block).toContain('# fail 2');
+        expect(block).toContain('Tua ultima nota (non verificata): Mancano i casi CSV con virgolette.');
       }
     });
 

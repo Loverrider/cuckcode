@@ -192,19 +192,42 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
 (architettur, refactor, progett, perché, race, deadlock, ottimizz, algoritm, sicurezza, migrazione); altrimenti false.
 `AgentState.thinkActive` riflette la decisione.
 
-### 3.7 Contesto e compattazione (`context.ts`, puro e testato)
+### 3.7 Contesto e compattazione (`context.ts`, `task-state.ts`, puri e testati)
 - `max` = nCtx da /props (fallback 16384). Stima token = caratteri/3.6 + 8 per messaggio (+ JSON tool_calls), calibrata col
-  rapporto reale `usage.prompt_tokens / stima` dell'ultima risposta (clamp 0.6–1.6).
+  rapporto reale `usage.prompt_tokens / stima` dell'ultima risposta (clamp 0.6–1.6). `usedTokens()` stima la PROSSIMA richiesta intera:
+  system prompt, storia, extra per-turno aggiunti all'ultimo messaggio utente (delta vault, richiamo memoria, working memory, checklist
+  di inizio turno) e schemi dei tool (stimati una volta per insieme di tool): prima gli ultimi due erano invisibili al trigger.
 - Prima di ogni richiesta, se `used/max ≥ compactThreshold`:
   1. **Stadio 1**: output dei tool più vecchi degli ultimi 2 round ridotti a 600 char (testa+coda, `[… N caratteri omessi …]`).
   2. **Stadio 2** (se ancora sopra soglia): riassunto via LLM (thinking OFF, max_tokens 700, niente tools) di tutti i messaggi
-     tranne system + coda recente (ultimi ~6, senza spezzare coppie assistant.tool_calls ↔ tool); sostituiti da un messaggio
-     `user` "[RIEPILOGO DEL CONTESTO PRECEDENTE] …" (deve includere obiettivo, decisioni, file toccati, stato checklist, prossimi passi).
+     tranne system + coda recente (ultimi ~6, senza spezzare coppie assistant.tool_calls ↔ tool); sostituiti da UN messaggio
+     `user` che inizia con il **blocco di stato deterministico** `<stato_compito>` (vedi sotto) seguito, solo in questo percorso, da
+     `Riassunto del modello (non verificato):` + il riassunto (obiettivo, decisioni, file toccati, stato checklist, prossimi passi).
   3. **Fallback**: se il riassunto fallisce, elimina i messaggi più vecchi fino a sotto soglia−0.1, mantenendo la coerenza delle coppie.
-  - Durante un `/goal` attivo (fase working/audit, senza tema `/compact`) lo stadio 2 NON chiama il modello:
-    `buildGoalCompactionSummary` ricostruisce lo stato (checklist, file letti, ultimo comando con esito, ultima nota) e in testa
-    resta la specifica integrale (`GOAL_PIN_HEADER`). Misurato su Qwen4 IQ3_XXS a 32k: 37 riassunti LLM in 90 min (~35 s l'uno).
+  - Durante un `/goal` attivo (fase working/audit, senza tema `/compact`) lo stadio 2 NON chiama il modello: il blocco di stato è
+    l'intero riassunto. Misurato su Qwen4 IQ3_XXS a 32k: 37 riassunti LLM in 90 min (~35 s l'uno).
+  - **Blocco di stato `<stato_compito>`** (`buildTaskStateBlock`, ≤ ~1.8k token, tetti per sezione che si riducono insieme): ricostruito a
+    ogni compattazione SOLO da dati durevoli (mai da testo scritto dal modello): (a) obiettivo — con goal attivo solo il rimando alla
+    sezione del system prompt (ciclo, fase), altrimenti l'ultima richiesta reale dell'utente integrale da `ui` (testa+coda con marcatore
+    se > 1500 car.); (b) istruzione del turno in corso (testo del turno senza obiettivo ripetuto né checklist, ≤ 1000 car.); (c) checklist
+    completa con id e stato (se troppo lunga: tutte le voci non completate + conteggio delle completate); (d) file modificati con +/-;
+    (e) ultima verifica (comando, PASS/FAIL/TIMEOUT, ultime righe) + `Modifiche dopo l’ultima verifica: sì (file)/no` (contatore di
+    modifiche `editSeq` confrontato con quello del comando); (f) tentativi falliti con conteggi (working memory); (g) file letti (solo
+    nomi, dal log UI); (h) ultima nota dell'assistente marcata «non verificata»; (i) registro cumulativo dei turni archiviati (ultimi 10 +
+    «altri N turni in <path>»; senza archivio e con compattazioni dice che il contesto più vecchio è stato riassunto/scartato senza copia);
+    (j) regola fissa: non ricostruire a memoria, rileggere con `read_file`/`vault_read`, dire se non si trova.
+    Lo usano TUTTI i percorsi (lossless, riassunto LLM, scarto di fallback, «niente da riassumere», scarto per overflow): dopo qualsiasi
+    compattazione il contesto è `[system] + [blocco di stato] + coda` e c'è sempre esattamente un blocco corrente (`applyCompaction`
+    sostituisce blocchi precedenti, vecchi riepiloghi e vecchi pin). A fine goal il blocco in storia viene ri-renderizzato sul posto
+    (`refreshStateBlock`) perché non rimandi a una sezione del system prompt che non c'è più.
+  - Dopo ogni compattazione il system prompt base viene ricostruito (checklist corrente) e `turnWorkingMemoryText` / `turnTodosText`
+    ripartono dallo stato attuale (la compattazione invalida già la KV cache). Dentro un goal, fra una compattazione e l'altra, il
+    system prompt resta byte-identico.
 - `/compact` forza stadio 1+2. Ogni compattazione → `SystemMessage` info + `context.compactions++`.
+- **Obiettivo del /goal nel system prompt** (non si compatta mai): finché la fase è working/audit il system prompt contiene la sezione
+  `OBIETTIVO DEL GOAL (verbatim, non perderlo mai)` con il testo integrale (≤ 12k car., testa+coda); la chiave della cache del prompt
+  include il testo. I prompt di ciclo (`buildGoal*Prompt`) non ripetono più l'obiettivo: rimandano a quella sezione. A goal concluso
+  (done/blocked/stopped/max_cycles) la sezione sparisce e nessun indice/`resume_context` porta più `Obiettivo:`.
 
 ### 3.8 Turno agente e loop /goal (`agent-runner.ts`)
 - Il turno prosegue attraverso tutti i round necessari. Prima di ogni richiesta verifica il contesto, poi esegue i tool in ordine.
@@ -235,7 +258,7 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
   compattazione. 3 round consecutivi composti solo da letture duplicate interrompono il turno.
 - **Contratto /goal in working memory**: all'avvio `SessionWorkingMemory.setGoalContract(obiettivo, todos)` ancora l'obiettivo
   (max 450 char) e le voci ancora aperte (max 10 × 90 char), risincronizzate dopo ogni `update_todo`; compaiono in cima al
-  blocco `<session_working_memory>` di ogni turno e nelle note di compattazione, così sopravvivono a ogni compattazione.
+  blocco `<session_working_memory>` di ogni turno (le note di compattazione sono sostituite dal blocco di stato, §3.7).
   `clearGoalContract()` a fine goal (anche `reset()`); senza contratto il blocco è invariato.
 
 ### 3.9 Fresh-Eyes Auditor e Anti-Stub / Anti-Mockup Gate (`auditor.ts`)
@@ -508,7 +531,8 @@ Il budget non usato da un canale passa agli altri. Ogni sezione iniettata riport
 Il canale qualità **esclude tutto `_cuckCoDe/`** (`excludePrefixes: ['_cuckCoDe/']`): memoria, decisioni, fix e sessioni scritti dall'app
 non vengono mai iniettati in automatico come "qualità"; restano leggibili con `vault_read` e i fix verificati passano dal canale errori (§6.6).
 Posizione nel prompt: il primo blocco vault del contesto resta nel **system prompt** (così `messages[0]` è stabile e llama-server riusa la KV cache);
-i blocchi calcolati nei turni successivi, se diversi, vengono **aggiunti all'ultimo messaggio utente** (`buildRequestMessages`), non al system prompt.
+dai turni successivi vengono **aggiunte all'ultimo messaggio utente** (`composeRequest`) solo le note NON già presenti nel blocco del system prompt
+(confronto per intestazione `### titolo — fonte: path#sezione`, `diffVaultContext`), al massimo 800 token; non al system prompt.
 Evento `vault:event {type:'turn'}` con `VaultTurnContext` (iniezioni, token, motivo, ms).
 
 ### 6.6 Memoria errori (`error-memory.ts`, puro e testato)
@@ -546,8 +570,15 @@ Evento `vault:event {type:'turn'}` con `VaultTurnContext` (iniezioni, token, mot
 ### 6.9 Compattazione lossless su vault
 Se vault attivo, scrivibile e `vaultLosslessCompact`: la compattazione (auto a soglia o `/compact`) archivia i messaggi rimossi in
 `_cuckCoDe/Sessions/<YYYY-MM-DD>-<progetto>.md` (append) come `## Compattazione N — HH:MM` con `### Turno k` (richiesta utente, risposte,
-tool call con argomenti, output dei tool, diff, errori integrali) e sostituisce nel contesto un **indice ~300 token**: obiettivo/checklist,
-file toccati, ultimi errori, e puntatori `vault_read({path:"_cuckCoDe/Sessions/…md", heading:"Turno k"})`. Senza vault resta il riassunto LLM (§3.7).
+tool call con argomenti, ragionamento (clip a 1500 car., etichettato), output dei tool, diff, errori integrali; il contenuto di `write_file` è
+salvato una volta sola, nel Diff) e sostituisce nel contesto il **blocco di stato** (§3.7) con i puntatori
+`vault_read({path:"_cuckCoDe/Sessions/…md", heading:"Turno k"})`. Non vengono mai archiviati come turni i blocchi di stato né i vecchi
+riepiloghi (sono rigenerabili); nei prompt di ciclo archiviati il testo dell'obiettivo è sostituito da `[obiettivo: nel prompt di sistema]`,
+quindi la prima pagina di `vault_read` è il contenuto reale del turno. **Rotazione**: oltre ~1.5 MB si continua in `<data>-<progetto>-2.md`,
+`-3.md`… (l'indicizzatore scarta le note > 2 MB; la numerazione dei turni riparte per file e il puntatore porta il path). Il **registro
+cumulativo** `{path, turno, etichetta, at}` (etichetta = richiesta reale, `ciclo N` o il tipo di gate/recupero) vive nel runner, è salvato
+con la chat/sessione (campo opzionale `archive`, max 400 voci) e alimenta la sezione «Archivio» del blocco di stato. Il testo non dichiara mai
+«nulla è andato perso»: dice che i turni sono in archivio e vanno riletti. Senza vault resta il riassunto LLM (§3.7).
 
 ### 6.10 /goal guidato dal vault
 - Audit obbligatorio arricchito: per le aree dei file cambiati, estrai fino a 12 voci `- [ ]` da note checklist del vault dell'area

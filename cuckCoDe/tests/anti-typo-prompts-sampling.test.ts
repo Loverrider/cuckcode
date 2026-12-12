@@ -43,7 +43,7 @@ describe('self-review prompts', () => {
   });
 
   it('the /goal audit includes the diff self-review before GOAL_COMPLETE', () => {
-    const audit = buildGoalAuditPrompt('obiettivo X');
+    const audit = buildGoalAuditPrompt();
     const review = audit.indexOf('Self-review del diff reale');
     expect(review).toBeGreaterThan(0);
     expect(audit.indexOf(GOAL_COMPLETE)).toBeGreaterThan(review);
@@ -91,8 +91,9 @@ describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)',
   });
 
   it('/goal start imposes the 4-step sequence: 1-to-1 requirement map, research, vertical slice, GOAL_BLOCKED instead of mockups', () => {
-    const p = buildGoalStartPrompt('integra driver, servizio e pannello di stato');
-    expect(p).toContain('OBIETTIVO /GOAL:\nintegra driver, servizio e pannello di stato');
+    const p = buildGoalStartPrompt();
+    // the goal text lives in the system prompt (OBIETTIVO DEL GOAL): the start prompt only points to it
+    expect(p).toContain('OBIETTIVO /GOAL: L’obiettivo integrale è nella sezione «OBIETTIVO DEL GOAL» del prompt di sistema');
     const steps = ['1. MAPPA REQUISITI 1-A-1', '2. RICERCA TECNICA PRIMA DEL CODICE', '3. VERTICAL SLICE (CORE PRIMA DELLA GUI)', '4. ZERO SCORCIATOIE / ZERO MOCKUP'].map((t) => p.indexOf(t));
     expect(steps.every((i, k) => i > 0 && (k === 0 || i > steps[k - 1]))).toBe(true);
     expect(p).toMatch(/una voce `update_todo` per OGNI modulo\/funzione richiesta \(niente accorpamenti o tagli\)/);
@@ -104,7 +105,7 @@ describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)',
   });
 
   it('/goal continue works on the next in_progress/pending item and completes only when every item has a real verified effect', () => {
-    const p = buildGoalContinuePrompt('G', [
+    const p = buildGoalContinuePrompt([
       { id: '1', title: 'modulo di rete', status: 'done' },
       { id: '2', title: 'pannello di stato', status: 'pending' },
     ]);
@@ -115,7 +116,7 @@ describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)',
   });
 
   it('/goal self-audit checks every requirement 1-to-1 with file:line, end-to-end wiring and a real effect, GOAL_BLOCKED over false completion', () => {
-    const audit = buildGoalAuditPrompt('obiettivo X');
+    const audit = buildGoalAuditPrompt();
     expect(audit.startsWith('AUDIT OBBLIGATORIO DI COMPLETAMENTO /GOAL:')).toBe(true);
     expect(audit).toMatch(/Verifica 1-a-1 OGNI requisito dell’obiettivo con `file:riga` reali/);
     expect(audit).toMatch(/ridotto per «sicurezza\/stabilità» o sostituito da un mockup\/simulatore/);
@@ -131,7 +132,7 @@ describe('anti-mockup / anti-scope-reduction prompts (compact, IQ2_S friendly)',
   it('/goal self-audit asks for one combined-input test of every invariant the goal states, run for real', () => {
     // Regression (bench "ini", build v10, 11/12): the spec said "parse(stringify(x)) deepEqual x"; the model's own tests only
     // covered simple shapes, so a section's plain keys written after its sub-sections (wrong nesting) passed the audit.
-    const audit = buildGoalAuditPrompt('obiettivo X');
+    const audit = buildGoalAuditPrompt();
     expect(audit).toContain('3. Casi combinati');
     expect(audit).toMatch(/regola che deve valere SEMPRE/);
     expect(audit).toMatch(/UN input che li combina TUTTI insieme/);

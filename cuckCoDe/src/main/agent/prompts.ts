@@ -1,5 +1,13 @@
 // System prompts and goal prompts (Italian), tuned for local Qwen4-35B-A3B coding agent discipline.
 import type { Mode, TodoItem } from '../../shared/types';
+import { truncateMiddle } from './context';
+
+/** Heading of the system-prompt section that holds the active /goal specification verbatim. */
+export const GOAL_SECTION_HEADER = 'OBIETTIVO DEL GOAL (verbatim, non perderlo mai)';
+/** The goal text in the system prompt is clipped (head + tail) beyond this many characters. */
+export const GOAL_SECTION_MAX_CHARS = 12_000;
+/** Cycle prompts point here instead of repeating the goal text. */
+export const GOAL_REF = 'L’obiettivo integrale è nella sezione «OBIETTIVO DEL GOAL» del prompt di sistema: rileggilo lì, non ricostruirlo a memoria.';
 
 export interface PromptContext {
   mode: Mode;
@@ -14,6 +22,8 @@ export interface PromptContext {
   memory?: string | null;
   /** Project memory (CUCK.md / AGENTS.md / CLAUDE.md): pre-rendered `<project_memory>` block, see renderProjectMemoryBlock. */
   projectMemory?: string | null;
+  /** Text of the ACTIVE /goal (working|audit): rendered verbatim as its own section of the system prompt. */
+  goal?: string | null;
   /** /goal from a note: todo titles that must be kept verbatim in update_todo. */
   goalNoteTodos?: readonly string[];
 }
@@ -141,6 +151,9 @@ export function buildSystemPrompt(ctx: PromptContext): string {
     '',
     ...MODE_SECTIONS[ctx.mode],
   );
+  if (ctx.goal?.trim()) {
+    lines.push('', `${GOAL_SECTION_HEADER}:`, truncateMiddle(ctx.goal.trim(), GOAL_SECTION_MAX_CHARS));
+  }
   if (ctx.vault?.active) {
     lines.push(
       '',
@@ -171,9 +184,9 @@ export function buildSystemPrompt(ctx: PromptContext): string {
   return lines.join('\n');
 }
 
-export function buildGoalStartPrompt(goal: string): string {
+export function buildGoalStartPrompt(): string {
   return (
-    `OBIETTIVO /GOAL:\n${goal}\n\n` +
+    `OBIETTIVO /GOAL: ${GOAL_REF}\n\n` +
     'Esplora con read_file/list_dir (indagini ampie: delegate_explore), poi in ordine:\n' +
     '1. MAPPA REQUISITI 1-A-1: una voce `update_todo` per OGNI modulo/funzione richiesta (niente accorpamenti o tagli).\n' +
     '2. RICERCA TECNICA PRIMA DEL CODICE: per API/struct/flussi di sistema complessi leggi header/SDK locali o doc ufficiale (`web_search`/`web_fetch`) e fissa l’API/buffer reale.\n' +
@@ -182,16 +195,16 @@ export function buildGoalStartPrompt(goal: string): string {
   );
 }
 
-export function buildGoalContinuePrompt(goal: string, todos: readonly TodoItem[]): string {
+export function buildGoalContinuePrompt(todos: readonly TodoItem[]): string {
   const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
   return (
-    `Continua autonomamente verso il completamento dell'obiettivo /GOAL.\nObiettivo: ${goal}\n${list}` +
+    `Continua autonomamente verso il completamento dell'obiettivo /GOAL.\n${GOAL_REF}\n${list}` +
     'Aggiorna update_todo e lavora sulla prossima voce `in_progress`/`pending` con implementazione reale (niente mockup o scorciatoie) e verifiche non interattive. ' +
     `Termina con \`${GOAL_COMPLETE}\` solo quando OGNI voce ha un effetto reale verificato.`
   );
 }
 
-export function buildGoalAuditPrompt(goal: string, vault?: VaultAuditExtra | null): string {
+export function buildGoalAuditPrompt(vault?: VaultAuditExtra | null): string {
   const extra: string[] = [];
   if (vault && vault.items.length > 0) {
     extra.push('', 'Checklist del vault da verificare (verifica ogni voce con prove reali, non a memoria):');
@@ -203,7 +216,7 @@ export function buildGoalAuditPrompt(goal: string, vault?: VaultAuditExtra | nul
   }
   return [
     'AUDIT OBBLIGATORIO DI COMPLETAMENTO /GOAL:',
-    `Obiettivo originale: ${goal}`,
+    `Obiettivo originale: ${GOAL_REF}`,
     '',
     'Prima di concludere definitivamente:',
     '1. Verifica 1-a-1 OGNI requisito dell’obiettivo con `file:riga` reali: nessun modulo omesso, ridotto per «sicurezza/stabilità» o sostituito da un mockup/simulatore.',
@@ -217,11 +230,11 @@ export function buildGoalAuditPrompt(goal: string, vault?: VaultAuditExtra | nul
 }
 
 /** Night shift: a cycle repeated the same failure (or made no progress): force a different strategy instead of ending the goal. */
-export function buildGoalRecoveryPrompt(goal: string, todos: readonly TodoItem[], what: string): string {
+export function buildGoalRecoveryPrompt(todos: readonly TodoItem[], what: string): string {
   const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
   return [
     `RECUPERO AUTOMATICO /GOAL: nel ciclo precedente si è ripetuto questo problema — ${what}`,
-    `Obiettivo: ${goal}${list}`,
+    `${GOAL_REF}${list}`,
     'CAMBIA STRATEGIA: rileggi con `read_file` il file esatto prima di modificarlo, prova un approccio alternativo ed esegui la verifica reale (build/test non interattivi).',
     'Se la voce corrente è davvero impossibile adesso, lasciala `pending`, spiega il motivo in una riga e passa alla prossima voce `pending`. Mai fingere un completamento.',
   ].join('\n');
@@ -231,11 +244,11 @@ export function buildGoalRecoveryPrompt(goal: string, todos: readonly TodoItem[]
  * Night shift: the model declared GOAL_BLOCKED for the first time. Before ending an unattended night, make it
  * prove the block (exact command + error) and try a real alternative; a second GOAL_BLOCKED is accepted.
  */
-export function buildGoalBlockedChallengePrompt(goal: string, todos: readonly TodoItem[], reason: string): string {
+export function buildGoalBlockedChallengePrompt(todos: readonly TodoItem[], reason: string): string {
   const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
   return [
     `VERIFICA DEL BLOCCO /GOAL: hai dichiarato il goal bloccato — «${reason.slice(0, 300)}».`,
-    `Obiettivo: ${goal}${list}`,
+    `${GOAL_REF}${list}`,
     'Prima di fermare il lavoro notturno dimostra che il blocco è reale e oggettivo:',
     '1. Riproduci la causa con un comando non interattivo (`run_command`) e riporta il comando esatto e l’errore esatto.',
     '2. Prova almeno UN approccio alternativo concreto (altra API built-in, altro file, correzione della causa radice). Requisiti difficili o lunghi NON sono un blocco.',
@@ -245,11 +258,11 @@ export function buildGoalBlockedChallengePrompt(goal: string, todos: readonly To
 }
 
 /** Night shift: the deadline is near. Stabilise only the current item, verify, no new features. */
-export function buildGoalWrapUpPrompt(goal: string, todos: readonly TodoItem[], minutesLeft: number): string {
+export function buildGoalWrapUpPrompt(todos: readonly TodoItem[], minutesLeft: number): string {
   const list = todos.length ? `\nChecklist corrente:\n${todos.map((t) => `- [${t.status}] ${t.title}`).join('\n')}\n` : '';
   return [
     `CHIUSURA /GOAL: restano circa ${Math.max(0, Math.round(minutesLeft))} minuti alla scadenza.`,
-    `Obiettivo: ${goal}${list}`,
+    `${GOAL_REF}${list}`,
     'Porta a termine e stabilizza SOLO la voce corrente, esegui la verifica reale (build/test non interattivi), aggiorna `update_todo`. Niente nuove funzionalità né nuove voci.',
     `Termina con \`${GOAL_COMPLETE}\` solo se OGNI voce è completata e verificata; altrimenti riepiloga ciò che resta da fare.`,
   ].join('\n');

@@ -339,3 +339,72 @@ export function buildInjection(input: InjectInput): InjectResult {
     },
   };
 }
+
+/** Per-turn vault delta appended to the last user message: at most this many tokens. */
+export const VAULT_DELTA_MAX_TOKENS = 800;
+const ITEM_HEADER_RE = /^### .+ — fonte: .+$/;
+
+interface ParsedItem {
+  channel: string;
+  header: string;
+  text: string;
+}
+
+function parseInjection(text: string): ParsedItem[] {
+  const titles = new Set<string>(Object.values(CHANNEL_TITLE));
+  const items: ParsedItem[] = [];
+  let channel = '';
+  let cur: ParsedItem | null = null;
+  for (const line of text.split('\n')) {
+    if (titles.has(line)) {
+      channel = line;
+      cur = null;
+    } else if (ITEM_HEADER_RE.test(line)) {
+      cur = { channel, header: line, text: line };
+      items.push(cur);
+    } else if (line === WRAPPER_CLOSE) {
+      cur = null;
+    } else if (cur) {
+      cur.text += `\n${line}`;
+    }
+  }
+  return items;
+}
+
+/**
+ * The part of this turn's `<vault_context>` that the system prompt's vault block (`base`) does not already hold:
+ * items are compared by their `### titolo — fonte: path#sezione` header. Capped at `maxTokens` (whole items first, the
+ * last one truncated when it is the only one that fits). '' when nothing is new.
+ */
+export function diffVaultContext(current: string, base: string, maxTokens = VAULT_DELTA_MAX_TOKENS): string {
+  if (!current) return '';
+  const known = new Set(parseInjection(base).map((i) => i.header));
+  const fresh = parseInjection(current).filter((i) => !known.has(i.header));
+  if (fresh.length === 0) return '';
+  const frame = estimateTextTokens(`${WRAPPER_OPEN}\n${WRAPPER_NOTE}\n${WRAPPER_CLOSE}`) + 2;
+  let used = frame;
+  const kept: ParsedItem[] = [];
+  for (const it of fresh) {
+    const titleCost = kept.some((k) => k.channel === it.channel) ? 0 : estimateTextTokens(it.channel) + 1;
+    const cost = estimateTextTokens(it.text) + 1 + titleCost;
+    if (used + cost <= maxTokens) {
+      kept.push(it);
+      used += cost;
+      continue;
+    }
+    if (kept.length === 0) {
+      const chars = Math.floor((maxTokens - used - titleCost - 2) * 3.6) - 2;
+      if (chars > 120) kept.push({ ...it, text: `${it.text.slice(0, chars).trimEnd()}…` });
+    }
+    break;
+  }
+  if (kept.length === 0) return '';
+  const blocks: string[] = [];
+  let channel = '';
+  for (const it of kept) {
+    if (it.channel && it.channel !== channel) blocks.push(it.channel);
+    channel = it.channel;
+    blocks.push(it.text);
+  }
+  return `${WRAPPER_OPEN}\n${WRAPPER_NOTE}\n${blocks.join('\n')}\n${WRAPPER_CLOSE}`;
+}

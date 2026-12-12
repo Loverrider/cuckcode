@@ -5,7 +5,8 @@ import type { ChatMessage } from '../src/main/agent/chat-types';
 import { SecurityError } from '../src/main/agent/security';
 import { errorSignature, type FixedEvent } from '../src/main/vault/error-memory';
 import { VaultIndex } from '../src/main/vault/indexer';
-import { archiveCompaction, buildIndexText, groupTurns, renderArchive } from '../src/main/vault/lossless';
+import { archiveCompaction, groupTurns } from '../src/main/vault/lossless';
+import { buildStateMessage, GOAL_PLACEHOLDER } from '../src/main/agent/task-state';
 import { fmList, fmString, parseFrontmatter } from '../src/main/vault/markdown';
 import {
   appendSessionArchive,
@@ -217,55 +218,138 @@ describe('lossless compaction archive', () => {
     expect(groupTurns(history()).map((g) => g.length)).toEqual([5, 2]);
   });
 
-  it('renders every message verbatim (requests, args, diffs, outputs) with ### Turno k headings', () => {
-    const r = renderArchive(history(), { project: 'p', date: new Date(2026, 0, 2, 9, 5), compactionNo: 1, goal: null, todos: [], files: [] }, 1);
-    expect(r.markdown).toContain('## Compattazione 1 — 09:05');
-    expect(r.markdown).toContain('### Turno 1');
-    expect(r.markdown).toContain('### Turno 2');
-    expect(r.markdown).toContain('> Aggiungi il tema scuro');
-    expect(r.markdown).toContain('+riga1');
-    expect(r.markdown).toContain('npm run build');
-    expect(r.markdown).toContain("error TS2322: Type 'string' is not assignable to type 'number'.");
-    expect(r.markdown).toContain('(errore)');
+  const META = { project: 'Mio Progetto', date: new Date(2026, 0, 2, 9, 5), compactionNo: 1, goal: null };
+
+  it('renders every message verbatim (requests, args, diffs, outputs) with ### Turno k headings', async () => {
+    const f = fresh();
+    const r = await archiveCompaction(f.root, history(), { ...META, project: 'p' });
+    const md = f.read(r.path);
+    expect(md).toContain('## Compattazione 1 — 09:05');
+    expect(md).toContain('### Turno 1');
+    expect(md).toContain('### Turno 2');
+    expect(md).toContain('> Aggiungi il tema scuro');
+    expect(md).toContain('+riga1');
+    expect(md).toContain('npm run build');
+    expect(md).toContain("error TS2322: Type 'string' is not assignable to type 'number'.");
+    expect(md).toContain('(errore)');
     expect(r.turns.map((t) => t.k)).toEqual([1, 2]);
   });
 
-  it('archiveCompaction appends under _cuckCoDe/Sessions, continues turn numbering and returns a short index with vault_read pointers', async () => {
+  it('archiveCompaction appends under _cuckCoDe/Sessions, continues turn numbering and reports where every turn went', async () => {
     const f = fresh();
     const before = manualSnapshot(f.root);
-    const meta = { project: 'Mio Progetto', date: new Date(2026, 0, 2, 9, 5), compactionNo: 1, goal: 'Tema scuro', todos: [{ id: '1', title: 'Prima', status: 'done' as const }], files: ['a.ts'] };
-    const r1 = await archiveCompaction(f.root, history(), meta);
+    const r1 = await archiveCompaction(f.root, history(), META);
     expect(r1.path).toBe('_cuckCoDe/Sessions/2026-01-02-mio-progetto.md');
     const first = f.read(r1.path);
     expect(parseFrontmatter(first).data).toBeDefined();
     expect(countArchivedTurns(f.root, r1.path)).toBe(2);
-    const r2 = await archiveCompaction(f.root, history(), { ...meta, compactionNo: 2 });
+    const r2 = await archiveCompaction(f.root, history(), { ...META, compactionNo: 2 });
     expect(r2.path).toBe(r1.path);
     const second = f.read(r2.path);
     expect(second.startsWith(first)).toBe(true); // append-only: previous content untouched
     expect(countArchivedTurns(f.root, r2.path)).toBe(4);
     expect(second).toContain('### Turno 3');
-    expect(r2.indexText).toContain('vault_read({path:"_cuckCoDe/Sessions/2026-01-02-mio-progetto.md", heading:"Turno 4"})');
-    expect(r2.indexText).toContain('Obiettivo: Tema scuro');
-    expect(r2.indexText).toContain('Ultimi errori:');
-    expect(r2.indexText.length).toBeLessThan(2400); // ~300 tokens
+    expect(r2.turns).toEqual([
+      { path: r1.path, k: 3, label: 'Aggiungi il tema scuro' },
+      { path: r1.path, k: 4, label: 'Ora sistema l’errore con ``` dentro' },
+    ]);
     expect(manualSnapshot(f.root)).toEqual(before);
   });
 
   it('the archive can be read back through the vault tools (heading = Turno k)', async () => {
     const f = fresh();
     const { vault } = await makeVaultService(f.root);
-    const r = await vault.archiveTurns(history(), { project: 'p', date: new Date(2026, 0, 2), compactionNo: 1, goal: null, todos: [], files: [] });
+    const r = await vault.archiveTurns(history(), { ...META, project: 'p', goal: null });
     const out = await vault.toolRead(r.path, 'Turno 2');
     expect(out).toContain('Ora sistema l’errore');
     vault.dispose();
   });
 
-  it('index text stays small even for big histories', () => {
-    const big: ChatMessage[] = Array.from({ length: 200 }, (_, i): ChatMessage => ({ role: i % 2 ? 'assistant' : 'user', content: `messaggio ${i} `.repeat(50) }));
-    const rendered = renderArchive(big, { project: 'p', date: new Date(), compactionNo: 1, goal: null, todos: [], files: [] }, 1);
-    const text = buildIndexText({ archivePath: '_cuckCoDe/Sessions/x.md', compactionNo: 1, turns: rendered.turns, goal: null, todos: [], files: [], head: big });
-    expect(text.length).toBeLessThan(2400);
+  it('never archives a state block or an old summary as a turn (they are regenerable), and labels internal prompts by kind', async () => {
+    const f = fresh();
+    const head: ChatMessage[] = [
+      buildStateMessage('<stato_compito>\nvecchio stato\n</stato_compito>', 'riassunto vecchio'),
+      { role: 'user', content: '[RIEPILOGO DEL CONTESTO PRECEDENTE]\nsummary legacy' },
+      { role: 'user', content: 'Richiesta reale dell’utente' },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'Continua autonomamente verso il completamento dell\'obiettivo /GOAL.\nL’obiettivo integrale è nella sezione...', turnLabel: 'ciclo 4' },
+      { role: 'assistant', content: 'passo' },
+      { role: 'user', content: '[VERIFICA OBBLIGATORIA PRIMA DI CONCLUDERE]\nmodifiche senza verifica' },
+      { role: 'assistant', content: 'verifico' },
+      { role: 'user', content: '[STUB / SEGNAPOSTO NEL CODICE — COMPLETA PRIMA DI CONCLUDERE]\nx' },
+      { role: 'assistant', content: 'sistemo' },
+    ];
+    const r = await archiveCompaction(f.root, head, META);
+    const md = f.read(r.path);
+    expect(md).not.toContain('vecchio stato');
+    expect(md).not.toContain('summary legacy');
+    expect(md).not.toContain('riassunto vecchio');
+    expect(r.turns.map((t) => t.label)).toEqual(['Richiesta reale dell’utente', 'ciclo 4', 'gate: verifica obbligatoria', 'gate: segnaposto nel codice']);
+    expect(r.turns.map((t) => t.k)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('stores the reasoning (clipped, labelled) and write_file content only once', async () => {
+    const f = fresh();
+    const content = Array.from({ length: 30 }, (_, i) => `riga-unica-${i}`).join('\n');
+    const reasoning = `INIZIO-RAGIONAMENTO ${'pensiero '.repeat(600)} FINE-RAGIONAMENTO`;
+    const head: ChatMessage[] = [
+      { role: 'user', content: 'crea il file' },
+      { role: 'assistant', content: '', reasoning_content: reasoning, tool_calls: [call('w1', 'write_file', { path: 'a.ts', content })] },
+      { role: 'tool', tool_call_id: 'w1', content: 'File scritto.' },
+      { role: 'assistant', content: '', tool_calls: [call('w2', 'write_file', { path: 'vuoto.txt', content: '' })] },
+      { role: 'tool', tool_call_id: 'w2', content: 'File scritto.' },
+    ];
+    const r = await archiveCompaction(f.root, head, META);
+    const md = f.read(r.path);
+    expect(md).toContain('Ragionamento');
+    expect(md).toContain('INIZIO-RAGIONAMENTO');
+    expect(md).toContain('FINE-RAGIONAMENTO');
+    expect(md.length).toBeLessThan(reasoning.length); // clipped, not stored whole
+    expect(md.match(/riga-unica-7\b/g)).toHaveLength(1); // content once (in the Diff), not also in the arguments
+    expect(md).toContain('+riga-unica-29');
+    expect(md).toContain('"path":"a.ts"');
+    expect(md).toContain('"path":"vuoto.txt"'); // no diff -> the arguments are kept as they are
+  });
+
+  it('replaces the goal text repeated inside an archived prompt with a placeholder, so page 1 of the turn is its real content', async () => {
+    const f = fresh();
+    const goal = 'Costruisci il motore di calcolo con parser, CLI e test di regressione completi.';
+    const head: ChatMessage[] = [
+      { role: 'user', content: `Continua verso l'obiettivo.\nObiettivo: ${goal}\nSegui la checklist.` },
+      { role: 'assistant', content: 'ok' },
+    ];
+    const r = await archiveCompaction(f.root, head, { ...META, goal });
+    const md = f.read(r.path);
+    expect(md).not.toContain(goal);
+    expect(md).toContain(`Obiettivo: ${GOAL_PLACEHOLDER}`);
+  });
+
+  it('rotates the archive before the readable limit: continues in -2, -3, restarts turn numbers per file and every pointer resolves', async () => {
+    const f = fresh();
+    const { vault } = await makeVaultService(f.root);
+    const big = (n: number): ChatMessage[] => [
+      { role: 'user', content: `richiesta ${n}` },
+      { role: 'assistant', content: '', tool_calls: [call(`r${n}`, 'run_command', { command: 'dump' })] },
+      { role: 'tool', tool_call_id: `r${n}`, content: `USCITA-${n} ${'x'.repeat(40_000)}` },
+    ];
+    const head = [1, 2, 3, 4, 5].flatMap(big);
+    const res = await vault.archiveTurns(head, { ...META, project: 'p', rotateBytes: 100_000 });
+    const paths = [...new Set(res.turns.map((t) => t.path))];
+    expect(paths).toEqual([
+      '_cuckCoDe/Sessions/2026-01-02-p.md',
+      '_cuckCoDe/Sessions/2026-01-02-p-2.md',
+      '_cuckCoDe/Sessions/2026-01-02-p-3.md',
+    ]);
+    expect(res.turns.map((t) => t.k)).toEqual([1, 2, 1, 2, 1]);
+    for (const p of paths) expect(Buffer.byteLength(f.read(p))).toBeLessThan(140_000);
+    for (const [i, t] of res.turns.entries()) {
+      const out = await vault.toolRead(t.path, `Turno ${t.k}`);
+      expect(out).toContain(`richiesta ${i + 1}`);
+    }
+    // a second compaction the same day continues in the last part, not in the full ones
+    const again = await vault.archiveTurns(big(6), { ...META, project: 'p', compactionNo: 2, rotateBytes: 100_000 });
+    expect(again.turns[0].path).toBe('_cuckCoDe/Sessions/2026-01-02-p-3.md');
+    vault.dispose();
   });
 });
 

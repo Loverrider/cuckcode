@@ -111,6 +111,21 @@ function ownUserText(text) {
   return text.slice(0, cut);
 }
 
+/**
+ * The active /goal specification lives in the system prompt (section "OBIETTIVO DEL GOAL"), no longer in the cycle
+ * prompts: the scenario markers typed in the goal text are read from there, up to the next system-prompt section.
+ */
+function goalSpecOf(messages) {
+  const sys = textOf(messages.find((m) => m.role === 'system'));
+  const at = sys.indexOf('OBIETTIVO DEL GOAL (verbatim, non perderlo mai):');
+  if (at < 0) return '';
+  const rest = sys.slice(at);
+  const ends = ['\n\nVault Obsidian (', '\n\n<', '\n\nChecklist iniziale', '\n\nChecklist corrente:', '\n\nPiano approvato']
+    .map((m) => rest.indexOf(m))
+    .filter((i) => i > 0);
+  return ends.length ? rest.slice(0, Math.min(...ends)) : rest;
+}
+
 function estimatePromptTokens(messages) {
   let chars = 0;
   for (const m of messages) chars += textOf(m).length + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
@@ -161,7 +176,8 @@ function plan(body) {
   // Markers are matched only on what the user typed: from turn 2 on the runner appends context blocks
   // (vault notes, memory recall, ...) to the latest user message, and a note quoting e.g. `[[goal-note]]`
   // must not steer the mock into another scenario.
-  const user = ownUserText(textOf(messages[lastUserIdx]));
+  const goalSpec = goalSpecOf(messages);
+  const user = `${ownUserText(textOf(messages[lastUserIdx]))}${goalSpec ? `\n${goalSpec}` : ''}`;
   const toolMsgs = messages.slice(lastUserIdx + 1).filter((m) => m.role === 'tool');
   const steps = toolMsgs.length;
   const lastTool = toolMsgs[toolMsgs.length - 1];
@@ -234,7 +250,7 @@ function plan(body) {
   }
 
   // ---- anti-stub gate scenarios (code files with placeholders)
-  const inHistory = (marker) => messages.some((m) => m.role === 'user' && textOf(m).includes(marker));
+  const inHistory = (marker) => goalSpec.includes(marker) || messages.some((m) => m.role === 'user' && textOf(m).includes(marker));
   const stubPrompt = user.includes('STUB / SEGNAPOSTO');
   if (user.includes('[[write-stub]]') || (stubPrompt && inHistory('[[write-stub]]'))) {
     if (stubPrompt) {

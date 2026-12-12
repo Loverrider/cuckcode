@@ -6,6 +6,7 @@ import type { ChatSummary, GoalState, TodoItem, UiMessage } from '../../shared/t
 import { parseSlash } from '../../shared/modes';
 import type { ChatMessage } from '../agent/chat-types';
 import { stripReasoning } from '../agent/context';
+import type { ArchiveRef } from '../agent/task-state';
 
 export const TITLE_MAX = 60;
 export const DEFAULT_TITLE = 'Nuova chat';
@@ -31,6 +32,8 @@ export interface ChatFile {
   planNoteHash?: string | null;
   goal: GoalState | null;
   compactions: number;
+  /** Archived turns of every lossless compaction (back-compatible: missing = none). */
+  archive?: ArchiveRef[];
 }
 
 // ---------------------------------------------------------------- pure helpers

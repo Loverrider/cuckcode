@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../src/main/agent/chat-types';
 import {
   SUMMARY_HEADER,
-  buildSummaryMessage,
   buildSummaryRequest,
   calibrationFrom,
   dropOldestUntil,
@@ -109,10 +108,7 @@ describe('stage 2 helpers: splitForSummary', () => {
 });
 
 describe('summary request / message', () => {
-  it('builds a user message with the mandatory header', () => {
-    const m = buildSummaryMessage('  obiettivo...  ');
-    expect(m.role).toBe('user');
-    expect(m.content).toBe(`${SUMMARY_HEADER}\nobiettivo...`);
+  it('keeps the legacy summary header recognisable (old saved chats start with it)', () => {
     expect(SUMMARY_HEADER).toBe('[RIEPILOGO DEL CONTESTO PRECEDENTE]');
   });
   it('request = system prompt + flattened head + final instruction, with no tool roles', () => {

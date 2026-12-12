@@ -20,4 +20,6 @@ export interface ChatMessage {
   reasoning_content?: string;
   /** Internal link to the originating UserMessage.id in the UI (stripped before sending over HTTP). */
   uiId?: string;
+  /** Internal archive label of a user turn that is not a real user request (e.g. `ciclo 3`); stripped before sending over HTTP. */
+  turnLabel?: string;
 }

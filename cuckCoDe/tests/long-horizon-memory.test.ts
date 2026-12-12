@@ -43,7 +43,7 @@ describe('WorkingMemory & deterministic user rule extraction', () => {
     expect(extractExplicitUserRules('/goal sistema il bootloader')).toHaveLength(0);
   });
 
-  it('tracks edits, deduplicates failures, clears resolved failures, hydrates from UI and renders compaction notes', () => {
+  it('tracks edits, deduplicates failures, clears resolved failures, hydrates from UI and exposes them to the compaction state block', () => {
     const wm = new SessionWorkingMemory();
     wm.recordEdit('src/efi_main.c', 12, 3);
     wm.recordCommandFailure('node build-efi.js', 'error LNK2019: unresolved external symbol _fltused');
@@ -56,9 +56,11 @@ describe('WorkingMemory & deterministic user rule extraction', () => {
     expect(block1).toContain('(2x)');
     expect(block1).toContain('Usa sempre /NODEFAULTLIB');
 
-    const compNotes = wm.renderCompactionNotes();
-    expect(compNotes).toContain('src/efi_main.c');
-    expect(compNotes).toMatch(/lnk2019/i);
+    expect(wm.getEditedFiles()).toEqual([{ file: 'src/efi_main.c', added: 12, deleted: 3 }]);
+    const failed = wm.getFailedAttempts();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ command: 'node build-efi.js', count: 2 });
+    expect(failed[0].error).toMatch(/lnk2019/i);
 
     wm.recordCommandSuccess('node build-efi.js');
     const block2 = wm.renderPromptBlock();

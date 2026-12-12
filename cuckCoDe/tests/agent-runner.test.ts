@@ -571,7 +571,9 @@ describe('compaction', () => {
     const next = mock.requests.at(-1)!;
     const first = next.messages[1];
     expect(first.role).toBe('user');
-    expect(String(first.content)).toMatch(/^\[RIEPILOGO DEL CONTESTO PRECEDENTE\]\nRiepilogo mock/);
+    // the deterministic state block leads; the model summary follows, labelled as unverified
+    expect(String(first.content)).toMatch(/^<stato_compito>/);
+    expect(String(first.content)).toContain('Riassunto del modello (non verificato):\nRiepilogo mock');
     expect(next.messages.length).toBeLessThan(before * 2 + 6);
   });
 
@@ -1129,8 +1131,9 @@ describe('Vault Brain in the agent loop', () => {
 
     await h.runner.submit('terza domanda');
     const first = mock.requests.at(-1)!.messages[1];
-    expect(String(first.content).startsWith('[RIEPILOGO DEL CONTESTO PRECEDENTE]')).toBe(true);
+    expect(String(first.content).startsWith('<stato_compito>')).toBe(true);
     expect(String(first.content)).toContain('vault_read({path:"_cuckCoDe/Sessions/');
+    expect(String(first.content)).not.toContain('nulla è andato perso');
     expect(manualSnapshot(fx.root)).toEqual(before);
   });
 

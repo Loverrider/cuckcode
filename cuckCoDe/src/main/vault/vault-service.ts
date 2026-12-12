@@ -24,7 +24,7 @@ import { ContextScript, findContextScript, type ContextBrief, type ScriptRunner 
 import { errorSignature, formatErrorMatch, lookupError, type ErrorMatch, type ErrorSignature } from './error-memory';
 import { buildInjection, clampBudget, WEB_FALLBACK_RULES } from './injector';
 import { SKIP_DIRS, VaultIndex } from './indexer';
-import { archiveCompaction, type ArchiveMeta } from './lossless';
+import { archiveCompaction, type ArchiveMeta, type ArchiveResult } from './lossless';
 import { extractWikilinks, isModelProposal, parseFrontmatter } from './markdown';
 import { rankSections } from './ranker';
 import { isInWriteDir, isManagedNotePath, isVaultApproved, resolveInVault, vaultRelative, writeManagedNote, writeNewNote } from './vault-paths';
@@ -725,11 +725,11 @@ export class VaultService {
   }
 
   // ------------------------------------------------------------ lossless archive
-  async archiveTurns(head: readonly ChatMessage[], meta: ArchiveMeta): Promise<{ path: string; indexText: string }> {
+  async archiveTurns(head: readonly ChatMessage[], meta: ArchiveMeta): Promise<ArchiveResult> {
     const root = this.info.path;
     if (!this.canArchive() || !root || !this.index) throw new Error('Archiviazione nel vault non disponibile.');
     const res = await archiveCompaction(root, head, meta);
-    await this.index.updateFile(res.path).catch(() => false);
+    for (const rel of new Set(res.turns.map((t) => t.path))) await this.index.updateFile(rel).catch(() => false);
     this.info = { ...this.info, ...this.index.stats };
     return res;
   }

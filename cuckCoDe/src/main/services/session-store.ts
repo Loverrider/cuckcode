@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { Mode, SessionInfo, ThinkSetting, TodoItem, UiMessage } from '../../shared/types';
 import type { ChatMessage } from '../agent/chat-types';
+import type { ArchiveRef } from '../agent/task-state';
 
 export interface SessionFile {
   version: 1;
@@ -20,6 +21,7 @@ export interface SessionFile {
   planNotePath?: string | null;
   planNoteHash?: string | null;
   compactions: number;
+  archive?: ArchiveRef[];
 }
 
 export function workspaceHash(root: string): string {

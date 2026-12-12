@@ -130,8 +130,8 @@ export async function streamChat(p: StreamParams): Promise<StreamResult> {
   }
 
   const stripWireMeta = (messages: readonly ChatMessage[]): ChatMessage[] =>
-    messages.some((m) => m.uiId !== undefined)
-      ? messages.map(({ uiId: _uiId, ...rest }) => rest)
+    messages.some((m) => m.uiId !== undefined || m.turnLabel !== undefined)
+      ? messages.map(({ uiId: _uiId, turnLabel: _turnLabel, ...rest }) => rest)
       : (messages as ChatMessage[]);
 
   const send = async (messages: ChatMessage[]): Promise<Response> => {

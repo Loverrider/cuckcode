@@ -11,6 +11,7 @@ import type {
   ApprovalDecision,
   AssistantMessage,
   GoalPhase,
+  GoalState,
   Mode,
   QueuedMessage,
   SessionInfo,
@@ -31,6 +32,7 @@ import { FailureTracker, normalizeErrorLine, type FixedEvent } from '../vault/er
 import type { GoalNoteSpec, VaultService } from '../vault/vault-service';
 import { buildDecisionDraft, buildFixDraft, buildFixSummaryRequest, fallbackFixSummary, parseFixSummary } from '../vault/writeback';
 import { contentHash } from '../vault/memory-notes';
+import { diffVaultContext } from '../vault/injector';
 import {
   buildGoalNote,
   buildPlanNote,
@@ -47,22 +49,22 @@ import {
 import { findMissingPlanPaths } from './plan-paths';
 import type { ChatMessage, WireToolCall } from './chat-types';
 import {
-  buildGoalCompactionSummary,
-  buildSummaryMessage,
   buildSummaryRequest,
   calibrationFrom,
+  CHARS_PER_TOKEN,
   dropOldestUntil,
   estimateTokens,
   splitForSummary,
-  SUMMARY_HEADER,
   trimOldToolOutputs,
   truncateMiddle,
 } from './context';
 import { streamChat, LlmConnectionError } from './llm-client';
+import { ARCHIVE_REFS_MAX, buildStateMessage, buildTaskStateBlock, isStateMessage, modelSummaryOf, sanitizeArchiveRefs, type ArchiveRef } from './task-state';
 import {
   APPROVE_PROMPT,
   GOAL_BLOCKED,
   GOAL_COMPLETE,
+  GOAL_REF,
   buildGoalAuditPrompt,
   buildGoalContinuePrompt,
   buildGoalRecoveryPrompt,
@@ -181,9 +183,6 @@ const COMPACT_HYSTERESIS = 0.15;
 const COMPACT_LOW_WATER_MIN = 0.3;
 /** Reasoning kept in the history between tool rounds (head + tail of the hypothesis); the UI keeps the full text. */
 const KEPT_REASONING_MAX_CHARS = 2400;
-/** The /goal specification pinned verbatim at the top of every compaction summary. */
-const GOAL_PIN_MAX_CHARS = 12_000;
-export const GOAL_PIN_HEADER = '[OBIETTIVO /GOAL — testo integrale, conservato a ogni compattazione: è la specifica di riferimento]';
 const TAIL_MESSAGES = 6;
 const SAVE_DEBOUNCE_MS = 400;
 const BUSY_TEXT = 'L’agente è occupato: attendi la fine del turno oppure usa /stop.';
@@ -499,7 +498,7 @@ export function buildTruncationRecoveryPrompt(opts: {
 }
 
 const INTERNAL_USER_MSG_RE =
-  /^(?:\[RIEPILOGO DEL CONTESTO PRECEDENTE\]|\[VERIFICA OBBLIGATORIA PRIMA DI CONCLUDERE\]|\[ALLINEA CHECKLIST PRIMA DI CHIUDERE|AUDIT OBBLIGATORIO DI COMPLETAMENTO \/GOAL:|Continua autonomamente verso il completamento|Riprendi dal punto di interruzione|La chiamata (?:a|al tool) |Hai esaurito il limite di token nel ragionamento|Hai ragionato a lungo|Il ragionamento interno è entrato in un loop|La risposta è entrata in un loop)/;
+  /^(?:\[RIEPILOGO DEL CONTESTO PRECEDENTE\]|<stato_compito>|\[VERIFICA OBBLIGATORIA PRIMA DI CONCLUDERE\]|\[ALLINEA CHECKLIST PRIMA DI CHIUDERE|AUDIT OBBLIGATORIO DI COMPLETAMENTO \/GOAL:|Continua autonomamente verso il completamento|Riprendi dal punto di interruzione|La chiamata (?:a|al tool) |Hai esaurito il limite di token nel ragionamento|Hai ragionato a lungo|Il ragionamento interno è entrato in un loop|La risposta è entrata in un loop)/;
 
 /**
  * Finds the index in `messages` (LLM history) corresponding to `ui[uiIdx]` (a `UserMessage`).
@@ -641,6 +640,16 @@ export class AgentRunner {
   /** How the last turn of runUser ended (null = it threw): read by /approve to mark the plan note eseguito / interrotto. */
   private lastTurnEnd: { aborted: boolean; failed: boolean } | null = null;
   private doneTodoTitles = new Set<string>();
+  // ---- Deterministic compaction state (see task-state.ts): everything here is durable session data, never model text
+  /** Archived turns of every lossless compaction of this chat (persisted with the chat). */
+  private archiveRefs: ArchiveRef[] = [];
+  /** The running turn's own instruction: the user message or the cycle / audit / recovery / fix-list prompt. */
+  private turnInstruction = '';
+  /** Counts successful edits; `fileEditSeq` / `lastVerification.editSeq` tell which files changed after the last verification. */
+  private editSeq = 0;
+  private readonly fileEditSeq = new Map<string, number>();
+  private lastVerification: { command: string; ok: boolean; timedOut: boolean; tail: string; editSeq: number } | null = null;
+  private toolTokens: { key: string; tokens: number } | null = null;
   // ---- Night shift (/goal non presidiato)
   private goalCheckpoint: GoalCheckpointState | null = null;
   /** Night shift: rewrites the crash-safe live report of the running goal (null outside /goal). */
@@ -983,6 +992,7 @@ export class AgentRunner {
     if (this.ui.length === 0) {
       this.state.todos = [];
       this.touched.clear();
+      this.resetVerificationState();
       this.commandLog = [];
       this.state.context.compactions = 0;
     }
@@ -1043,6 +1053,7 @@ export class AgentRunner {
     this.approvedPlanNote = null;
     this.state.goal = file.goal ? { ...file.goal, phase: file.goal.phase === 'working' || file.goal.phase === 'audit' ? 'stopped' : file.goal.phase } : null;
     this.state.context.compactions = file.compactions ?? 0;
+    this.archiveRefs = sanitizeArchiveRefs(file.archive);
     this.workingMemory.hydrateFromUi(this.ui);
     this.chat = {
       id: file.id,
@@ -1091,6 +1102,9 @@ export class AgentRunner {
     this.baseTodosSig = '';
     this.tracker.reset();
     this.touched.clear();
+    this.resetVerificationState();
+    this.archiveRefs = [];
+    this.turnInstruction = '';
     this.commandLog = [];
     this.goalNote = null;
     this.doneTodoTitles.clear();
@@ -1168,6 +1182,7 @@ export class AgentRunner {
       planNoteHash: this.state.planNoteHash ?? null,
       goal: this.state.goal,
       compactions: this.state.context.compactions,
+      archive: this.archiveRefs,
     };
     try {
       await this.chats.save(file);
@@ -1214,6 +1229,7 @@ export class AgentRunner {
     this.state.goal = null;
     this.state.sessionName = data.name;
     this.state.context.compactions = data.compactions ?? 0;
+    this.archiveRefs = sanitizeArchiveRefs(data.archive);
     this.refreshContext();
     this.opts.emit({ type: 'messages:reset', messages: this.getMessages() });
     this.emitState();
@@ -1448,6 +1464,7 @@ export class AgentRunner {
       this.goalNote = note;
       this.commandLog = [];
       this.recentCommands = [];
+      this.resetVerificationState();
       this.doneTodoTitles.clear();
       if (note && note.todos.length > 0) {
         this.state.todos = note.todos.slice(0, 50).map((title, i) => ({ id: `todo-${i + 1}`, title: title.slice(0, 200), status: 'pending' as const }));
@@ -1489,7 +1506,7 @@ export class AgentRunner {
       this.refreshContext(); // the /goal compaction threshold applies from the first state update
       this.emitState();
 
-      let prompt = buildGoalStartPrompt(goalText);
+      let prompt = buildGoalStartPrompt();
       let displayText: string | undefined = note ? `/goal da nota: ${goalText.split('\n')[0].slice(0, 120)}` : `/goal ${goalText}`;
       let nextIsAudit = false;
       /** The next turn fixes the issues of a refused Fresh-Eyes audit: its GOAL_COMPLETE goes straight back to the auditor. */
@@ -1546,7 +1563,7 @@ export class AgentRunner {
             const minutesLeft = ((goal.deadline ?? Date.now()) - Date.now()) / 60_000;
             this.addSystem('warn', `Scadenza vicina (${Math.max(0, Math.round(minutesLeft))} min): fase di chiusura, niente nuove funzionalità.`);
             // A pending audit / audit fix already is the closing step: keep it.
-            if (!nextIsAudit && !nextIsAuditFix) prompt = buildGoalWrapUpPrompt(goalText, this.state.todos, minutesLeft);
+            if (!nextIsAudit && !nextIsAuditFix) prompt = buildGoalWrapUpPrompt(this.state.todos, minutesLeft);
           }
           goal.phase = nextIsAudit ? 'audit' : 'working';
           this.emitState();
@@ -1604,14 +1621,14 @@ export class AgentRunner {
                 break;
               }
               this.addSystem('info', 'Server Qwen4 di nuovo online: riprendo il goal.');
-              prompt = `Il server LLM era temporaneamente offline ed è tornato disponibile: riprendi dal punto esatto in cui ti eri interrotto.\n${buildGoalContinuePrompt(goalText, this.state.todos)}`;
+              prompt = `Il server LLM era temporaneamente offline ed è tornato disponibile: riprendi dal punto esatto in cui ti eri interrotto.\n${buildGoalContinuePrompt(this.state.todos)}`;
             } else {
               const what =
                 out.failureKind === 'json'
                   ? 'argomenti JSON non validi nelle chiamate ai tool (usa JSON valido, contenuti brevi e modifiche chirurgiche con edit_file)'
                   : failMsg;
               this.addSystem('warn', `Recupero automatico ${budget.recoveries}: ${failMsg} Cambio strategia al prossimo ciclo.`);
-              prompt = buildGoalRecoveryPrompt(goalText, this.state.todos, what);
+              prompt = buildGoalRecoveryPrompt(this.state.todos, what);
             }
             this.emitState();
             continue;
@@ -1629,7 +1646,7 @@ export class AgentRunner {
               nextIsAudit = false;
               nextIsAuditFix = false;
               this.addSystem('warn', 'Il modello ha dichiarato il goal bloccato: richiedo una verifica del blocco prima di fermare il lavoro.');
-              prompt = buildGoalBlockedChallengePrompt(goalText, this.state.todos, why);
+              prompt = buildGoalBlockedChallengePrompt(this.state.todos, why);
               this.emitState();
               continue;
             }
@@ -1670,7 +1687,7 @@ export class AgentRunner {
             }
             nextIsAudit = true;
             nextIsAuditFix = false;
-            prompt = buildGoalAuditPrompt(goalText, await this.vaultAuditExtra());
+            prompt = buildGoalAuditPrompt(await this.vaultAuditExtra());
             continue;
           }
           nextIsAudit = false; // an audit that did not conclude with COMPLETE must be repeated later
@@ -1695,13 +1712,12 @@ export class AgentRunner {
             goal.recoveries = budget.recoveries;
             this.addSystem('warn', `Recupero automatico ${budget.recoveries}: nessun progresso negli ultimi ${watch.cyclesWithoutChange} cicli. Cambio strategia.`);
             prompt = buildGoalRecoveryPrompt(
-              goalText,
               this.state.todos,
               `nessun progresso (file, checklist, verifiche) negli ultimi ${watch.cyclesWithoutChange} cicli: si gira a vuoto`,
             );
             continue;
           }
-          prompt = buildGoalContinuePrompt(goalText, this.state.todos);
+          prompt = buildGoalContinuePrompt(this.state.todos);
         }
       } catch (err) {
         finalPhase = 'blocked';
@@ -1716,6 +1732,7 @@ export class AgentRunner {
         this.goalCheckpoint = null;
         this.goalProgressWriter = null;
         this.workingMemory.clearGoalContract();
+        this.refreshStateBlock();
         this.state.mode = 'code';
         this.state.activeCommand = null;
         this.goalNote = null;
@@ -2251,6 +2268,7 @@ export class AgentRunner {
       planNotePath: this.state.planNotePath ?? null,
       planNoteHash: this.state.planNoteHash ?? null,
       compactions: this.state.context.compactions,
+      archive: this.archiveRefs,
     };
   }
 
@@ -2265,7 +2283,9 @@ export class AgentRunner {
     const hadPriorWork = this.messages.length > 0 || this.state.todos.length > 0 || this.touched.size > 0 || this.workingMemory.hasEditedFiles();
     const uiId = o.showUser ? randomUUID() : undefined;
     if (o.showUser) this.editBaseline.clear(); // a new user prompt (or goal start) opens a new change set
-    this.messages.push(uiId ? { role: 'user', content: userText, uiId } : { role: 'user', content: userText });
+    this.turnInstruction = userText;
+    const turnLabel = o.cycle ? `ciclo ${o.cycle}${o.audit ? ' (audit / correzioni)' : ''}` : undefined;
+    this.messages.push({ role: 'user', content: userText, ...(uiId ? { uiId } : {}), ...(turnLabel ? { turnLabel } : {}) });
     if (uiId) {
       this.addUi({ id: uiId, kind: 'user', ts: Date.now(), text: o.displayText ?? userText, mode: this.state.mode });
     }
@@ -2305,7 +2325,7 @@ export class AgentRunner {
             todos: this.state.todos,
             hasEditedFiles: this.touched.size > 0 || this.workingMemory.hasEditedFiles(),
             wasInterrupted,
-            goalText: this.state.goal?.text ?? null,
+            goalText: this.activeGoal()?.text ?? null,
           })
         : '';
 
@@ -2538,6 +2558,7 @@ export class AgentRunner {
       vault: { active: this.vaultActive(), context: vaultContext },
       memory: this.opts.memory?.buildPromptBlock(this.projectKey(), this.chat.id) ?? null,
       projectMemory: this.projectMemory ? renderProjectMemoryBlock(this.projectMemory.file, this.projectMemory.text) : null,
+      goal: this.activeGoal()?.text ?? null,
       goalNoteTodos: this.goalNote?.todos,
     });
   }
@@ -2547,11 +2568,16 @@ export class AgentRunner {
   }
 
   /**
-   * Keeps messages[0] byte-for-byte stable across turns in the same mode/workspace/plan so llama-server
+   * Keeps messages[0] byte-for-byte stable across turns in the same mode/workspace/plan/goal so llama-server
    * reuses its KV cache instead of re-evaluating the entire prompt from token 0 on every follow-up message.
    * Per-turn vault deltas and live checklist updates are attached transiently to the latest user message.
    */
   private buildRequestMessages(): ChatMessage[] {
+    return this.composeRequest(true);
+  }
+
+  /** `commit` = false is a pure estimate: it never freezes the base system prompt or the turn checklist snapshot. */
+  private composeRequest(commit: boolean): ChatMessage[] {
     const key = [
       this.state.mode,
       this.opts.getRoot() ?? '',
@@ -2559,18 +2585,29 @@ export class AgentRunner {
       this.goalNote?.todos?.join('|') ?? '',
       this.vaultActive() ? '1' : '0',
       this.projectMemory?.signature ?? '',
+      this.activeGoal()?.text ?? '',
     ].join('\0');
     const todosSig = this.todosSignature();
-    if (this.baseSystemPrompt === null || key !== this.baseSystemKey) {
-      this.baseVaultText = this.vaultText;
-      this.baseTodosSig = todosSig;
-      this.baseSystemKey = key;
-      this.baseSystemPrompt = this.systemPrompt(this.baseVaultText, this.state.todos);
+    let basePrompt = this.baseSystemPrompt;
+    let baseVault = this.baseVaultText;
+    let baseTodosSig = this.baseTodosSig;
+    if (basePrompt === null || key !== this.baseSystemKey) {
+      baseVault = this.vaultText;
+      baseTodosSig = todosSig;
+      basePrompt = this.systemPrompt(baseVault, this.state.todos);
+      if (commit) {
+        this.baseVaultText = baseVault;
+        this.baseTodosSig = baseTodosSig;
+        this.baseSystemKey = key;
+        this.baseSystemPrompt = basePrompt;
+      }
     }
-    const msgs: ChatMessage[] = [{ role: 'system', content: this.baseSystemPrompt }, ...this.messages];
+    const msgs: ChatMessage[] = [{ role: 'system', content: basePrompt }, ...this.messages];
     const extras: string[] = [];
-    if (this.vaultText && this.vaultText !== this.baseVaultText) {
-      extras.push(this.vaultText);
+    // Only the vault notes the system prompt does not already hold, capped (the full block used to be repeated every turn).
+    const vaultDelta = diffVaultContext(this.vaultText, baseVault);
+    if (vaultDelta) {
+      extras.push(vaultDelta);
     }
     if (this.memoryRecallText) {
       extras.push(this.memoryRecallText);
@@ -2581,18 +2618,20 @@ export class AgentRunner {
     if (this.turnResumeText) {
       extras.push(this.turnResumeText);
     }
-    if (this.turnTodosText === null) {
+    let turnTodos = this.turnTodosText;
+    if (turnTodos === null) {
       const st = todoStats(this.state.todos);
-      this.turnTodosText =
-        todosSig && todosSig !== this.baseTodosSig
+      turnTodos =
+        todosSig && todosSig !== baseTodosSig
           ? [
               `Checklist a inizio turno (${st.done}/${st.total}; gli esiti di update_todo successivi sono più recenti):`,
               ...this.state.todos.map((t) => `- [${t.status}] ${t.title}`),
             ].join('\n')
           : '';
+      if (commit) this.turnTodosText = turnTodos;
     }
-    if (this.turnTodosText) {
-      extras.push(this.turnTodosText);
+    if (turnTodos) {
+      extras.push(turnTodos);
     }
     if (extras.length > 0) {
       for (let i = msgs.length - 1; i >= 1; i--) {
@@ -2609,28 +2648,28 @@ export class AgentRunner {
     return this.opts.getNCtx() ?? DEFAULT_NCTX;
   }
 
-  /** Recomputes used/pct/threshold and the per-part breakdown with the same estimator (system, vault injection, user+assistant, tool results). */
+  /** Recomputes used/pct/threshold and the per-part breakdown with the same estimator (system + tool schemas, vault injection, user+assistant, tool results). */
   private refreshContext(): void {
     const max = this.nCtx();
     const cal = this.calibration;
-    const fullSysPrompt = this.systemPrompt();
-    const sys = estimateTokens([{ role: 'system', content: fullSysPrompt }], cal);
-    const sysNoVault = this.vaultText ? estimateTokens([{ role: 'system', content: this.systemPrompt('') }], cal) : sys;
+    const request = this.composeRequest(false);
+    const sys = estimateTokens([request[0]], cal);
+    const sysNoVault = request[0].content.includes('<vault_context') ? estimateTokens([{ role: 'system', content: this.systemPrompt('') }], cal) : sys;
     const tools = estimateTokens(
       this.messages.filter((m) => m.role === 'tool'),
       cal,
     );
-    const history = estimateTokens(
-      this.messages.filter((m) => m.role !== 'tool'),
-      cal,
-    );
-    const used = estimateTokens([{ role: 'system', content: fullSysPrompt }, ...this.messages], cal);
+    const schemas = Math.round(this.toolSchemaTokens() * cal);
+    const used = this.usedTokens();
+    const vault = Math.max(0, sys - sysNoVault);
+    const system = sysNoVault + schemas;
     const ctx = this.state.context;
     ctx.max = max;
     ctx.used = used;
     ctx.pct = Math.min(100, Math.round((used / max) * 100));
     ctx.threshold = this.compactThreshold();
-    ctx.breakdown = { system: sysNoVault, vault: Math.max(0, sys - sysNoVault), history, tools };
+    // history = everything else (user/assistant messages and the per-turn extras on the last user message)
+    ctx.breakdown = { system, vault, history: Math.max(0, used - system - vault - tools), tools };
   }
 
   private async generate(
@@ -2649,7 +2688,7 @@ export class AgentRunner {
   }> {
     const readOnly = modeMeta(this.state.mode).readOnly;
     const request: ChatMessage[] = this.buildRequestMessages();
-    const rawEstimate = estimateTokens(request, 1);
+    const rawEstimate = estimateTokens(request, 1) + this.toolSchemaTokens();
     let msg: AssistantMessage | null = null;
     const ensureUi = (): AssistantMessage => {
       if (!msg) {
@@ -2991,6 +3030,7 @@ export class AgentRunner {
       const deleted = res.diff?.deleted ?? 0;
       this.tracker.recordEdit(file, added, deleted);
       this.workingMemory.recordEdit(file, added, deleted);
+      this.fileEditSeq.set(file.replace(/\\/g, '/').trim(), ++this.editSeq);
       const prev = this.touched.get(file) ?? { added: 0, deleted: 0 };
       this.touched.set(file, { added: prev.added + added, deleted: prev.deleted + deleted });
       editedFile = file;
@@ -3109,7 +3149,9 @@ export class AgentRunner {
   private recordCommandForAudit(command: string, ok: boolean, timedOut: boolean, output: string): void {
     const cmd = command.replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!cmd) return;
-    this.recentCommands.push({ command: cmd, ok, timedOut, tail: output.length > 900 ? output.slice(-900) : output });
+    const tail = output.length > 900 ? output.slice(-900) : output;
+    this.recentCommands.push({ command: cmd, ok, timedOut, tail });
+    this.lastVerification = { command: cmd, ok, timedOut, tail, editSeq: this.editSeq };
     if (this.recentCommands.length > AUDIT_COMMANDS_KEPT) this.recentCommands.splice(0, this.recentCommands.length - AUDIT_COMMANDS_KEPT);
   }
 
@@ -3255,7 +3297,7 @@ export class AgentRunner {
       outcome: 'retry',
       reason,
       prompt: buildAuditFixPrompt({
-        goal: goalText,
+        goal: GOAL_REF,
         round,
         maxRounds: AUDITOR_MAX_ROUNDS,
         issues: result?.issues ?? [],
@@ -3290,12 +3332,37 @@ export class AgentRunner {
   }
 
   // ------------------------------------------------------------ compaction
-  private systemTokens(): number {
-    return estimateTokens([{ role: 'system', content: this.systemPrompt() }], this.calibration);
+  /** The /goal currently driving the run (working|audit); null once it ended or when there is none. */
+  private activeGoal(): GoalState | null {
+    const g = this.state.goal;
+    return g && (g.phase === 'working' || g.phase === 'audit') ? g : null;
   }
 
+  private resetVerificationState(): void {
+    this.editSeq = 0;
+    this.fileEditSeq.clear();
+    this.lastVerification = null;
+  }
+
+  /** Tokens of the tool schemas sent with every request, estimated once per tool set. */
+  private toolSchemaTokens(): number {
+    const readOnly = modeMeta(this.state.mode).readOnly;
+    const flags = { vault: this.vaultActive(), memory: Boolean(this.opts.memory) };
+    const key = `${readOnly}|${flags.vault}|${flags.memory}`;
+    if (this.toolTokens?.key !== key) {
+      this.toolTokens = { key, tokens: Math.ceil(JSON.stringify(getToolSchemas(readOnly, flags)).length / CHARS_PER_TOKEN) };
+    }
+    return this.toolTokens.tokens;
+  }
+
+  /** Estimated tokens of the NEXT request: system prompt, history, the per-turn extras on the last user message and the tool schemas. */
   private usedTokens(): number {
-    return estimateTokens(this.messages, this.calibration) + this.systemTokens();
+    return Math.round((estimateTokens(this.composeRequest(false), 1) + this.toolSchemaTokens()) * this.calibration);
+  }
+
+  /** Everything in the next request except the history messages (system prompt, extras, tool schemas). */
+  private overheadTokens(): number {
+    return Math.max(0, this.usedTokens() - estimateTokens(this.messages, this.calibration));
   }
 
   /** Auto (threshold) or forced (/compact) compaction. Returns true if anything changed. */
@@ -3331,12 +3398,14 @@ export class AgentRunner {
       }
     }
 
+    const carried = this.carriedModelSummary();
     const split = splitForSummary(this.messages, force && this.messages.length < TAIL_MESSAGES + 3 ? 2 : TAIL_MESSAGES);
-    const nothingToSummarize = split.head.length === 0 || (split.head.length === 1 && split.head[0].content.startsWith(SUMMARY_HEADER));
+    const nothingToSummarize = split.head.every(isStateMessage);
     if (nothingToSummarize) {
       if (lossless) stage1();
       this.dropIfOverflowing(max, notes);
-      if (notes.length) {
+      if (notes.length > 0) {
+        this.applyCompaction(this.messages, carried, max, notes, 'drop');
         this.announceCompaction(`Contesto compattato (${notes.join(', ')}).`, 'info');
         return true;
       }
@@ -3346,75 +3415,149 @@ export class AgentRunner {
 
     this.setPhase('compacting');
     try {
-      let summary = '';
-      let archivedPath: string | null = null;
+      let archived = false;
       if (lossless && this.opts.vault) {
         try {
           const res = await this.opts.vault.archiveTurns(split.head, {
             project: this.projectName(),
             date: new Date(),
             compactionNo: this.state.context.compactions + 1,
-            goal: this.state.goal?.text ?? null,
-            todos: this.state.todos,
-            files: [...this.touched.keys()],
+            goal: this.activeGoal()?.text ?? null,
           });
-          summary = res.indexText;
-          archivedPath = res.path;
+          this.recordArchive(res.turns);
+          notes.push(`${split.head.length} messaggi archiviati in ${res.path}`);
+          archived = true;
         } catch {
-          archivedPath = null; // vault write failed: fall back to the LLM summary below
+          archived = false; // vault write failed: fall back to the LLM summary below
         }
       }
-      // During an active /goal the state is rebuilt by the program (see buildGoalCompactionSummary): no LLM call.
-      const goalState = !archivedPath && !focus && this.goalPinBlock() !== '';
-      if (!archivedPath) summary = goalState ? buildGoalCompactionSummary(split.head, this.state.todos) : await this.summarize(split.head, signal, focus);
-      if (!summary) throw new Error('riassunto vuoto');
-      const wmNotes = this.workingMemory.renderCompactionNotes();
-      const pin = this.goalPinBlock();
-      const withNotes = wmNotes ? `${summary.trim()}\n\n[Stato operativo di sessione preservato]\n${wmNotes}` : summary;
-      const fullSummary = pin && !withNotes.includes(GOAL_PIN_HEADER) ? `${pin}\n\n${withNotes}` : withNotes;
-      this.messages = [buildSummaryMessage(fullSummary), ...split.tail];
-      notes.push(archivedPath ? `${split.head.length} messaggi archiviati in ${archivedPath}` : `${split.head.length} messaggi riassunti`);
-      this.dropIfOverflowing(max, notes);
-      this.ensureGoalPin();
+      // During an active /goal the state block is the whole summary: no LLM call (each one cost ~35 s on the single slot).
+      let summary = carried;
+      if (!archived && (focus || !this.activeGoal())) {
+        summary = await this.summarize(this.summaryInput(split.head), signal, focus);
+        if (!summary.trim()) throw new Error('riassunto vuoto');
+      }
+      if (!archived) notes.push(`${split.head.length} messaggi riassunti`);
+      this.applyCompaction(split.tail, summary, max, notes, 'drop');
       this.announceCompaction(`Contesto compattato (${notes.join(', ')}).`, 'info');
     } catch (err) {
       if (isAbort(err, signal)) throw err;
-      const target = Math.max(0.2, threshold - 0.1) * max - this.systemTokens();
       const before = this.messages.length;
-      this.messages = dropOldestUntil(this.messages, Math.max(256, target), this.calibration);
-      this.ensureGoalPin();
+      this.applyCompaction(this.messages, carried, max, notes, 'fallback', Math.max(0.2, threshold - 0.1));
       this.announceCompaction(
-        `Riassunto non riuscito (${(err as Error).message}): eliminati ${before - this.messages.length} messaggi più vecchi.`,
+        `Riassunto non riuscito (${(err as Error).message}): eliminati ${Math.max(0, before - this.messages.length)} messaggi più vecchi.`,
         'warn',
       );
     }
     return true;
   }
 
-  /**
-   * The /goal specification, verbatim. A summary used to keep only ~450 chars of it (and the summary request clips
-   * each message to 2000 chars): with a 7k-char spec Qwen4 lost the requirements after the first compaction, hunted
-   * for them in memory and outside the workspace, and implemented from guesses (12/38 hidden tests).
-   */
-  private goalPinBlock(): string {
-    const g = this.state.goal;
-    if (!g || (g.phase !== 'working' && g.phase !== 'audit')) return '';
-    return `${GOAL_PIN_HEADER}\n${truncateMiddle(g.text, GOAL_PIN_MAX_CHARS)}`;
+  /** The model-written summary of an earlier (LLM-path) compaction, carried verbatim and labelled unverified. */
+  private carriedModelSummary(): string {
+    const m = this.messages.find(isStateMessage);
+    return m ? modelSummaryOf(m) : '';
   }
 
-  /** After any lossy drop, the history must still open with the pinned goal specification. */
-  private ensureGoalPin(): void {
-    const pin = this.goalPinBlock();
-    const head = this.state.goal?.text.slice(0, 200) ?? '';
-    if (!pin || this.messages.some((m) => m.role === 'user' && (m.content.includes(GOAL_PIN_HEADER) || (head && m.content.includes(head))))) return;
-    this.messages = [buildSummaryMessage(pin), ...this.messages];
+  /** Head messages as the summary request sees them: state blocks are dropped, only their model summary is kept. */
+  private summaryInput(head: readonly ChatMessage[]): ChatMessage[] {
+    return head.flatMap((m): ChatMessage[] => {
+      if (!isStateMessage(m)) return [m];
+      const prev = modelSummaryOf(m);
+      return prev ? [{ role: 'user', content: `[RIEPILOGO PRECEDENTE, non verificato]\n${prev}` }] : [];
+    });
+  }
+
+  private recordArchive(turns: ReadonlyArray<{ path: string; k: number; label: string }>): void {
+    const at = Date.now();
+    this.archiveRefs.push(...turns.map((t) => ({ path: t.path, turn: t.k, label: t.label, at })));
+    if (this.archiveRefs.length > ARCHIVE_REFS_MAX) this.archiveRefs.splice(0, this.archiveRefs.length - ARCHIVE_REFS_MAX);
+    this.chat.dirty = true;
+    this.scheduleSave();
+  }
+
+  /** Latest real user request, verbatim (the UI log is never compacted). */
+  private latestUserRequest(): string | null {
+    for (let i = this.ui.length - 1; i >= 0; i--) {
+      const m = this.ui[i];
+      if (m.kind === 'user') return m.text;
+    }
+    return null;
+  }
+
+  private lastAssistantNote(): string {
+    for (let i = this.ui.length - 1; i >= 0; i--) {
+      const m = this.ui[i];
+      if (m.kind === 'assistant' && m.text.trim()) return m.text;
+    }
+    return '';
+  }
+
+  private filesRead(): string[] {
+    const seen: string[] = [];
+    for (let i = this.ui.length - 1; i >= 0 && seen.length < 20; i--) {
+      const m = this.ui[i];
+      if (m.kind === 'tool' && m.tool === 'read_file' && m.status === 'done' && typeof m.args?.path === 'string' && !seen.includes(m.args.path)) seen.push(m.args.path);
+    }
+    return seen.reverse();
+  }
+
+  /** The `<stato_compito>` block, rendered from durable state only (checklist, edits, last real command, failures, archive, UI log). */
+  private taskStateBlock(compactionNo = this.state.context.compactions + 1): string {
+    const goal = this.activeGoal();
+    const v = this.lastVerification;
+    const edited = this.workingMemory.getEditedFiles();
+    return buildTaskStateBlock({
+      goal: goal ? { cycle: goal.cycle, ...(goal.maxCycles ? { maxCycles: goal.maxCycles } : {}), phase: goal.phase, text: goal.text } : null,
+      userRequest: this.latestUserRequest(),
+      instruction: this.turnInstruction || null,
+      todos: this.state.todos,
+      edited,
+      verification: v ? { command: v.command, ok: v.ok, timedOut: v.timedOut, tail: v.tail } : null,
+      editedAfterVerification: v ? [...this.fileEditSeq].filter(([, seq]) => seq > v.editSeq).map(([f]) => f) : edited.map((f) => f.file),
+      failed: this.workingMemory.getFailedAttempts(),
+      filesRead: this.filesRead(),
+      lastNote: this.lastAssistantNote(),
+      archive: this.archiveRefs,
+      compactions: compactionNo,
+    });
+  }
+
+  /**
+   * Every compaction path ends here: the context becomes [state block] + `rest`, with exactly one current state block
+   * (a previous one, an old summary or a legacy goal pin is replaced). 'drop' trims `rest` only when the window is nearly
+   * full; 'fallback' (summary failed) always drops the oldest groups down to `targetRatio` of the window.
+   */
+  private applyCompaction(rest: readonly ChatMessage[], modelSummary: string, max: number, notes: string[], mode: 'drop' | 'fallback', targetRatio = 0.7): void {
+    const state = buildStateMessage(this.taskStateBlock(), modelSummary);
+    const reserve = estimateTokens([state], this.calibration);
+    this.messages = rest.filter((m) => !isStateMessage(m));
+    if (mode === 'fallback') {
+      this.messages = dropOldestUntil(this.messages, Math.max(256, targetRatio * max - this.overheadTokens() - reserve), this.calibration);
+    } else {
+      this.dropIfOverflowing(max, notes, reserve);
+    }
+    this.messages = [state, ...this.messages];
+    // The system prompt carries the checklist and the goal: rebuild it once now (the compaction already invalidates the KV cache).
+    this.baseSystemPrompt = null;
+    this.turnWorkingMemoryText = this.workingMemory.renderPromptBlock();
+    this.turnTodosText = null;
+  }
+
+  /**
+   * Re-renders the state block in place (goal over: its "see the goal in the system prompt" line would be stale).
+   * No block, no change: it never creates one.
+   */
+  private refreshStateBlock(): void {
+    const i = this.messages.findIndex(isStateMessage);
+    if (i < 0) return;
+    this.messages = this.messages.map((m, k) => (k === i ? buildStateMessage(this.taskStateBlock(this.state.context.compactions), modelSummaryOf(m)) : m));
   }
 
   /** Last resort: when even the compacted history nearly fills the window, drop the oldest groups. */
-  private dropIfOverflowing(max: number, notes: string[]): void {
-    if (this.usedTokens() / max < 0.92) return;
+  private dropIfOverflowing(max: number, notes: string[], reserve = 0): void {
+    if ((this.usedTokens() + reserve) / max < 0.92) return;
     const before = this.messages.length;
-    this.messages = dropOldestUntil(this.messages, Math.max(256, 0.7 * max - this.systemTokens()), this.calibration);
+    this.messages = dropOldestUntil(this.messages, Math.max(256, 0.7 * max - this.overheadTokens() - reserve), this.calibration);
     if (this.messages.length < before) notes.push(`eliminati ${before - this.messages.length} messaggi più vecchi`);
   }
 

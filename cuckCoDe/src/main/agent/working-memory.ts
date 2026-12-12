@@ -185,6 +185,11 @@ export class SessionWorkingMemory {
     this.editedFiles.set(clean, { added: prev.added + added, deleted: prev.deleted + deleted });
   }
 
+  /** Files edited in this chat (rebuilt from the UI log when a chat is reopened), most recent last. */
+  getEditedFiles(limit = 40): Array<{ file: string; added: number; deleted: number }> {
+    return [...this.editedFiles.entries()].slice(-limit).map(([file, s]) => ({ file, added: s.added, deleted: s.deleted }));
+  }
+
   hasEditedFiles(): boolean {
     return this.editedFiles.size > 0;
   }
@@ -305,29 +310,11 @@ export class SessionWorkingMemory {
     return ['<session_working_memory>', ...lines, '</session_working_memory>'].join('\n');
   }
 
-  /** Compact notes appended to compaction summaries so long multi-compaction debug loops never lose state. */
-  renderCompactionNotes(): string {
-    const parts: string[] = [];
-    if (this.goalContract) {
-      parts.push(`Obiettivo /goal attivo (NON ridurre lo scope, nessun mockup): ${this.goalContract.goal}`);
-      if (this.goalContract.openItems.length > 0) parts.push(`Requisiti ancora aperti: ${this.goalContract.openItems.join(' | ')}`);
-    }
-    if (this.editedFiles.size > 0) {
-      parts.push(`File modificati: ${[...this.editedFiles.keys()].slice(-12).join(', ')}`);
-    }
-    if (this.failed.size > 0) {
-      const list = [...this.failed.values()]
-        .sort((a, b) => b.ts - a.ts)
-        .slice(0, 5)
-        .map((f) => `${f.command} -> ${f.error}`);
-      parts.push(`Errori/tentativi già falliti: ${list.join(' | ')}`);
-    }
-    if (this.verified.length > 0) {
-      parts.push(`Comandi verificati OK: ${this.verified.join(' | ')}`);
-    }
-    if (this.constraints.length > 0) {
-      parts.push(`Vincoli utente: ${this.constraints.join(' | ')}`);
-    }
-    return parts.join('\n');
+  /** Failed commands still unresolved, most recent first, with how many times each failed (input of the compaction state block). */
+  getFailedAttempts(limit = MAX_FAILED): Array<{ command: string; error: string; count: number }> {
+    return [...this.failed.values()]
+      .sort((x, y) => y.ts - x.ts)
+      .slice(0, limit)
+      .map((f) => ({ command: f.command, error: f.error, count: f.count }));
   }
 }
