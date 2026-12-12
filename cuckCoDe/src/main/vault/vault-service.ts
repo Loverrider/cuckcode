@@ -25,9 +25,9 @@ import { errorSignature, formatErrorMatch, lookupError, type ErrorMatch, type Er
 import { buildInjection, clampBudget, WEB_FALLBACK_RULES } from './injector';
 import { SKIP_DIRS, VaultIndex } from './indexer';
 import { archiveCompaction, type ArchiveMeta } from './lossless';
-import { extractWikilinks } from './markdown';
+import { extractWikilinks, isModelProposal, parseFrontmatter } from './markdown';
 import { rankSections } from './ranker';
-import { isInWriteDir, isVaultApproved, resolveInVault, vaultRelative } from './vault-paths';
+import { isInWriteDir, isManagedNotePath, isVaultApproved, resolveInVault, vaultRelative, writeManagedNote, writeNewNote } from './vault-paths';
 import { buildProposalDraft, linkTitlesFromTurn, saveLessonDraft } from './writeback';
 
 const DECLARATION_FILES = ['CLAUDE.md', 'AGENTS.md', 'GEMINI.md'] as const;
@@ -47,7 +47,14 @@ export interface VaultServiceOptions {
   debounceMs?: number;
   /** false disables fs.watch (tests). */
   watch?: boolean;
+  /** Vault notes (never `_cuckCoDe/`) injected in a turn or opened with vault_read: feeds the per-project usage counts. */
+  onNotesUsed?: (paths: string[]) => void;
+  /** A note under `_cuckCoDe/` changed on disk (watcher, or saved by the app): the memory notes may need a read-back / rewrite. */
+  onWriteDirChanged?: (rel: string) => void;
 }
+
+/** First line of vault_read for a note proposed by the model (type: proposal / fonte: modello). */
+export const UNVERIFIED_NOTE_WARNING = '⚠ Nota proposta dal modello, NON verificata: controlla nel codice prima di basarti su di essa.';
 
 interface Choice {
   path: string | null;
@@ -110,6 +117,11 @@ export class VaultService {
   private pinned = new Set<string>();
   private excluded = new Set<string>();
   private lessons = new Map<string, LessonDraft>();
+  /** Vault paths of every lesson saved in this process, in order (the runner links the ones saved while a goal ran). */
+  private savedLessonLog: string[] = [];
+  private pendingSaves = new Set<Promise<unknown>>();
+  /** Notes opened with vault_read since the last `resetReadLog` (the plan note lists the ones used while planning). */
+  private readLog = new Set<string>();
   private lastTurn: VaultTurnContext | null = null;
   private stackCache = new Map<string, string[]>();
   private turnSeq = 0;
@@ -353,9 +365,18 @@ export class VaultService {
     const files = [...this.pending];
     this.pending.clear();
     for (const rel of files) await index.updateFile(rel).catch(() => false);
+    for (const rel of files) if (isInWriteDir(rel)) this.notifyWriteDir(rel);
     if (files.length > 0 && this.index === index) {
       this.info = { ...this.info, ...index.stats, indexedAt: Date.now() };
       this.emit({ type: 'info', info: this.getInfo() });
+    }
+  }
+
+  private notifyWriteDir(rel: string): void {
+    try {
+      this.o.onWriteDirChanged?.(rel);
+    } catch {
+      /* a failing listener must never break the vault */
     }
   }
 
@@ -435,7 +456,8 @@ export class VaultService {
       title = `${title} — ${sec.heading ?? ''}`.trim();
     }
     const truncated = content.length > PREVIEW_MAX_CHARS;
-    return { path: relPath, title, content: truncated ? content.slice(0, PREVIEW_MAX_CHARS) : content, truncated };
+    const unverified = isModelProposal(note?.frontmatter ?? parseFrontmatter(raw).data);
+    return { path: relPath, title, content: truncated ? content.slice(0, PREVIEW_MAX_CHARS) : content, truncated, ...(unverified ? { unverified: true } : {}) };
   }
 
   private resolveNote(rel: string): { abs: string; relPath: string } {
@@ -465,7 +487,19 @@ export class VaultService {
       last = i;
     }
     const more = last < lines.length ? `\n[… continua: usa start_line=${last + 1} (righe ${last + 1}-${lines.length})]` : '';
-    return `Nota: ${note.path}${heading ? `#${heading}` : ''} (righe ${start}-${last} di ${lines.length})\n${out.join('\n')}${more}`;
+    this.noteUsed([note.path]);
+    this.readLog.add(note.path);
+    const warning = note.unverified ? `${UNVERIFIED_NOTE_WARNING}\n` : '';
+    return `${warning}Nota: ${note.path}${heading ? `#${heading}` : ''} (righe ${start}-${last} di ${lines.length})\n${out.join('\n')}${more}`;
+  }
+
+  resetReadLog(): void {
+    this.readLog.clear();
+  }
+
+  /** Vault paths opened with vault_read since `resetReadLog`, with their titles. */
+  readLogNotes(): Array<{ path: string; title: string }> {
+    return [...this.readLog].map((p) => ({ path: p, title: this.index?.notes.get(p)?.title ?? p.split('/').pop()!.replace(/\.(md|canvas)$/i, '') }));
   }
 
   /** Output of the vault_search tool: top 6 sections. */
@@ -561,8 +595,19 @@ export class VaultService {
     const marked = result.context.injections.map((i) => (this.pinned.has(i.id) || this.pinned.has(i.path) ? { ...i, pinned: true } : i));
     const context = { ...result.context, injections: marked };
     this.lastTurn = context;
+    this.noteUsed(context.injections.map((i) => i.path));
     this.emit({ type: 'turn', context });
     return { text: result.text, context };
+  }
+
+  private noteUsed(paths: readonly string[]): void {
+    const used = [...new Set(paths.filter((p) => /\.(md|canvas)$/i.test(p) && !isInWriteDir(p)))];
+    if (used.length === 0) return;
+    try {
+      this.o.onNotesUsed?.(used);
+    } catch {
+      /* usage counting is best effort */
+    }
   }
 
   /** Error-memory lookup for a failing command output (null when no signature / no match / inactive). */
@@ -584,9 +629,60 @@ export class VaultService {
     this.lessons.set(draft.id, draft);
     this.emit({ type: 'lesson', lesson: { ...draft } });
     if (this.o.getSettings().vaultAutoSaveLessons && this.isWritable()) {
-      void this.saveLesson(draft.id).catch((err: Error) => this.notice('warn', `Salvataggio automatico non riuscito: ${err.message}`));
+      const saving = this.saveLesson(draft.id).catch((err: Error) => this.notice('warn', `Salvataggio automatico non riuscito: ${err.message}`));
+      this.pendingSaves.add(saving);
+      void saving.finally(() => this.pendingSaves.delete(saving));
     }
     return draft;
+  }
+
+  /** Number of lessons saved so far: a mark for `lessonsSavedSince`. */
+  lessonLogSize(): number {
+    return this.savedLessonLog.length;
+  }
+
+  /** Paths of the lessons saved after `mark` (waits for the automatic saves still in flight). */
+  async lessonsSavedSince(mark: number): Promise<string[]> {
+    while (this.pendingSaves.size > 0) await Promise.allSettled([...this.pendingSaves]);
+    return this.savedLessonLog.slice(mark);
+  }
+
+  // ------------------------------------------------------------ plan / goal notes (write-back, only _cuckCoDe/)
+  /** Exclusive create of `_cuckCoDe/<Plans|Goals>/<baseName>.md` (never overwrites: -2, -3 ...). Indexed and announced like a saved lesson. */
+  async createWorkNote(dir: 'Plans' | 'Goals', baseName: string, content: string): Promise<string> {
+    const root = this.info.path;
+    if (!this.index || !root) throw new Error('Vault Brain non attivo: collega un vault per salvare le note.');
+    if (!this.info.writable) throw new Error('Il vault non è scrivibile.');
+    const rel = await writeNewNote(root, dir, baseName, content);
+    await this.afterManagedWrite(rel);
+    return rel;
+  }
+
+  /** Reads a plan note back (whitelisted path only). null when it does not exist or cannot be read. */
+  async readManagedNote(rel: string): Promise<string | null> {
+    const root = this.info.path;
+    if (!this.index || !root || !isManagedNotePath(rel)) return null;
+    try {
+      return await fs.promises.readFile(resolveInVault(root, rel), 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  /** Rewrites an app-managed note (whitelist only). true when the file changed. */
+  async updateManagedNote(rel: string, content: string): Promise<boolean> {
+    const root = this.info.path;
+    if (!this.index || !root) throw new Error('Vault Brain non attivo.');
+    if (!this.info.writable) throw new Error('Il vault non è scrivibile.');
+    const changed = await writeManagedNote(root, rel, content);
+    if (changed) await this.afterManagedWrite(rel);
+    return changed;
+  }
+
+  private async afterManagedWrite(rel: string): Promise<void> {
+    await this.index?.updateFile(rel).catch(() => false);
+    if (this.index) this.info = { ...this.info, ...this.index.stats };
+    this.notifyWriteDir(rel);
   }
 
   async saveLesson(id: string): Promise<LessonDraft> {
@@ -598,8 +694,10 @@ export class VaultService {
     if (!this.info.writable) throw new Error('Il vault non è scrivibile.');
     const rel = await saveLessonDraft(root, draft);
     draft.savedPath = rel;
+    this.savedLessonLog.push(rel);
     await this.index.updateFile(rel).catch(() => false);
     this.info = { ...this.info, ...this.index.stats };
+    this.notifyWriteDir(rel);
     this.emit({ type: 'lesson:saved', lesson: { ...draft } });
     return { ...draft };
   }
@@ -712,12 +810,14 @@ export class VaultService {
       goalText: `${content.title ?? 'Nota'}\n\n${body}`.trim(),
       todos: open.map((t) => t.text),
       specNotes: this.linkedFrom(content.markdown, selfRel),
-      tick: tickInNote && open.length > 0 ? { filePath: abs, kind, items: open.map((t) => ({ title: t.text, line: t.line, raw: t.raw })) } : null,
+      // The user's own vault notes are never modified: ticking is allowed only for notes under _cuckCoDe/ or files outside the vault.
+      tick: tickInNote && open.length > 0 && !this.isInsideVaultNote(abs) ? { filePath: abs, kind, items: open.map((t) => ({ title: t.text, line: t.line, raw: t.raw })) } : null,
     };
   }
 
   /** Ticks the checkbox of a finished todo in the dropped note (only if its line is unchanged). */
   async tickNoteItem(tick: NonNullable<GoalNoteSpec['tick']>, title: string): Promise<boolean> {
+    if (this.isInsideVaultNote(tick.filePath)) return false;
     const at = tick.items.findIndex((i) => i.title === title);
     if (at < 0) return false;
     const [item] = tick.items.splice(at, 1);

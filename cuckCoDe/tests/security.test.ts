@@ -500,7 +500,7 @@ describe('validatePatch: audit L1', () => {
   it('SettingsStore: defaults for the vault, clamping, a rejected patch leaves state untouched', () => {
     const store = new SettingsStore(path.join(dir, 'settings.json'));
     const s = store.get();
-    expect(s).toMatchObject({ vaultEnabled: true, vaultAutoSaveLessons: false, vaultLosslessCompact: true, vaultUseContextScript: false, bottomDrawerOpen: false });
+    expect(s).toMatchObject({ vaultEnabled: true, vaultAutoSaveLessons: true, vaultLosslessCompact: true, vaultUseContextScript: false, bottomDrawerOpen: false });
     expect(s.vaultByProject).toEqual({});
     expect(store.update({ vaultBudgetTokens: 99999 }).vaultBudgetTokens).toBe(2400);
     expect(store.update({ vaultBudgetTokens: 10 }).vaultBudgetTokens).toBe(1800);

@@ -7,6 +7,7 @@ import { basename, bytesToGb, shortPath } from '../lib/format';
 import { renderMarkdown } from '../lib/markdown';
 import { useStore } from '../lib/store';
 import { Button } from './ui/Button';
+import { OpenInObsidian } from './ui/OpenInObsidian';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { Sheet } from './ui/Sheet';
 import { Switch } from './ui/Switch';
@@ -208,7 +209,14 @@ function NotePreviewSheet({ path, heading, title, onClose }: { path: string; hea
   const html = note ? renderMarkdown(note.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')) : '';
 
   return (
-    <Sheet title={note?.title ?? title ?? basename(path)} onClose={onClose} width={640} testId="note-preview-sheet" footer={<Button onClick={onClose}>Chiudi</Button>}>
+    <Sheet title={note?.title ?? title ?? basename(path)} onClose={onClose} width={640} testId="note-preview-sheet"
+      footer={
+        <>
+          <OpenInObsidian path={path} />
+          <Button onClick={onClose}>Chiudi</Button>
+        </>
+      }
+    >
       <p className="note-path mono truncate" title={path}>
         {path}
         {heading ? ` › ${heading}` : ''}

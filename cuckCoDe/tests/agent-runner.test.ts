@@ -6,7 +6,7 @@ import { RETIRED_COMMANDS } from '../src/shared/modes';
 import { UNTRUSTED_PREFIX } from '../src/main/agent/security';
 import { trimOldToolOutputs } from '../src/main/agent/context';
 import { errorSignature } from '../src/main/vault/error-memory';
-import { createHarness, startMockLlama, waitFor, type Harness, type MockLlama } from './helpers/harness';
+import { createHarness, makeTempDir, removeDir, startMockLlama, waitFor, type Harness, type MockLlama } from './helpers/harness';
 import { createFixtureVault, manualSnapshot, type FixtureVault } from './helpers/vault-fixture';
 
 let mock: MockLlama;
@@ -930,7 +930,7 @@ describe('Vault Brain in the agent loop', () => {
   });
 
   it('vault_propose_note only creates a draft (never writes), with forged frontmatter stripped', async () => {
-    const { h, fx } = await setupVault();
+    const { h, fx } = await setupVault({ vaultAutoSaveLessons: false });
     const before = manualSnapshot(fx.root);
     await h.runner.submit('[[propose-note]] salva la lezione');
     const [draft] = lessons(h);
@@ -1023,9 +1023,22 @@ describe('Vault Brain in the agent loop', () => {
   describe('/goal from a dropped note', () => {
     const NOTE = '# Piano di lavoro\nMarcatore [[goal-note]]\n- [ ] Prima voce\n- [ ] Seconda voce\n';
 
+    // Ticking is only allowed on files outside the vault (or under _cuckCoDe/): the user's own vault notes are never modified.
+    const outsideNote = (): string => {
+      const dir = makeTempDir('cuck-note');
+      outsideDirs.push(dir);
+      const file = path.join(dir, 'Piano di lavoro.md');
+      fs.writeFileSync(file, NOTE);
+      return file;
+    };
+    const outsideDirs: string[] = [];
+    afterEach(() => {
+      while (outsideDirs.length) removeDir(outsideDirs.pop()!);
+    });
+
     it('todos come from the note; finished ones are ticked in the note only with tickInNote', async () => {
-      const { h, fx } = await setupVault({ goalAutoApprove: true }, { 'Programmazione/Piano di lavoro.md': NOTE });
-      const file = path.join(fx.root, 'Programmazione', 'Piano di lavoro.md');
+      const { h } = await setupVault({ goalAutoApprove: true });
+      const file = outsideNote();
       const spec = await h.vault!.buildGoalFromNote(file, true);
       expect(spec.todos).toEqual(['Prima voce', 'Seconda voce']);
       expect(spec.tick?.items).toHaveLength(2);
@@ -1046,9 +1059,22 @@ describe('Vault Brain in the agent loop', () => {
       expect(fs.readFileSync(file, 'utf8')).toBe(NOTE);
     });
 
-    it('a line edited by the user in the meantime is never ticked', async () => {
+    it('a note inside the vault (outside _cuckCoDe/) is never ticked, even when tickInNote is requested', async () => {
       const { h, fx } = await setupVault({ goalAutoApprove: true }, { 'Programmazione/Piano di lavoro.md': NOTE });
       const file = path.join(fx.root, 'Programmazione', 'Piano di lavoro.md');
+      const spec = await h.vault!.buildGoalFromNote(file, true);
+      expect(spec.todos).toEqual(['Prima voce', 'Seconda voce']);
+      expect(spec.tick).toBeNull();
+      // a hand-built tick spec is refused too
+      const forged = { filePath: file, kind: 'md' as const, items: [{ title: 'Prima voce', line: 3, raw: '- [ ] Prima voce' }] };
+      expect(await h.vault!.tickNoteItem(forged, 'Prima voce')).toBe(false);
+      await h.runner.startGoalFromNote(spec);
+      expect(fs.readFileSync(file, 'utf8')).toBe(NOTE);
+    });
+
+    it('a line edited by the user in the meantime is never ticked', async () => {
+      const { h } = await setupVault({ goalAutoApprove: true });
+      const file = outsideNote();
       const spec = await h.vault!.buildGoalFromNote(file, true);
       const edited = NOTE.replace('- [ ] Prima voce', '- [ ] Prima voce (modificata dall’utente)');
       fs.writeFileSync(file, edited);

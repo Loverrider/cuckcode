@@ -8,6 +8,7 @@ import { basename } from '../../lib/format';
 import { useStore } from '../../lib/store';
 import { cx } from '../../lib/cx';
 import { Button } from '../ui/Button';
+import { OpenInObsidian } from '../ui/OpenInObsidian';
 import { Ic } from '../ui/Ic';
 import { Composer } from './Composer';
 import { AssistantBlock, SystemRow, ToolCard, UserBubble } from './Messages';
@@ -56,12 +57,14 @@ function GoalBanner() {
 
 function PlanBar() {
   const planReady = useStore((s) => s.agent.planReady);
+  const planNotePath = useStore((s) => s.agent.planNotePath);
   const toast = useStore((s) => s.toast);
   if (!planReady) return null;
   return (
     <div className="plan-bar" role="status">
       <Ic icon={CircleCheck} className="tone-green" />
       <span className="plan-text">Piano pronto</span>
+      {planNotePath && <OpenInObsidian path={planNotePath} />}
       <Button variant="primary" onClick={() => api.agent.approvePlan().catch((e: unknown) => toast('error', cleanError(e)))}>
         Approva ed esegui
       </Button>

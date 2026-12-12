@@ -5,6 +5,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { GoalPhase, TodoItem } from '../../shared/types';
+import { writeFileDurable, writeFlushed } from '../util/durable-write';
 import { stripLeadingCd } from '../vault/error-memory';
 
 export { stripLeadingCd };
@@ -199,23 +200,7 @@ function fileStamp(t: Date): string {
   return `${t.getFullYear()}${pad(t.getMonth() + 1)}${pad(t.getDate())}-${pad(t.getHours())}${pad(t.getMinutes())}`;
 }
 
-/** Writes `data` and flushes it to the disk before returning (an unflushed file can read back as zeros after a power loss). */
-async function writeFlushed(file: string, data: string, flag: 'w' | 'wx'): Promise<void> {
-  const fh = await fs.open(file, flag);
-  try {
-    await fh.writeFile(data, 'utf8');
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-}
-
-/** Crash-safe replace: temp file + fsync + rename, so the target is either the old or the new full content, never half/zeros. */
-export async function writeFileDurable(file: string, data: string): Promise<void> {
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFlushed(tmp, data, 'w');
-  await fs.rename(tmp, file);
-}
+export { writeFileDurable };
 
 /** Root-relative path of the live report of the goal started at `startedAt`. */
 export function progressReportRel(startedAt: number): string {

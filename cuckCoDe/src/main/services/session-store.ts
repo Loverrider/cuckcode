@@ -17,6 +17,8 @@ export interface SessionFile {
   ui: UiMessage[];
   todos: TodoItem[];
   lastPlan: string | null;
+  planNotePath?: string | null;
+  planNoteHash?: string | null;
   compactions: number;
 }
 

@@ -1544,6 +1544,7 @@ export function createMockApi(): CuckApi {
         return { path, title: n.title, content, truncated: false };
       },
       getTurnContext: async () => ({ ...turn, injections: turn.injections.map((i) => ({ ...i })) }),
+      openInObsidian: async () => undefined,
       setPinned: async (id, pinned) => {
         turn = { ...turn, injections: turn.injections.map((i) => (i.id === id ? { ...i, pinned } : i)) };
       },
@@ -1626,7 +1627,7 @@ export function createMockApi(): CuckApi {
       cancel: async () => undefined,
     },
     memory: {
-      getSnapshot: async () => ({ filePath: 'mock/memory.json', vaultMirrorPath: '_cuckCoDe/Memory.md', updatedAt: Date.now(), facts: [], projects: [], chats: [] }),
+      getSnapshot: async () => ({ filePath: 'mock/memory.json', vaultMirrorPath: '_cuckCoDe/00 - cuckCoDe.md', updatedAt: Date.now(), facts: [], projects: [], chats: [] }),
       search: async () => [],
       addFact: async (input) => ({
         id: `fact-${Date.now()}`,
@@ -1639,7 +1640,7 @@ export function createMockApi(): CuckApi {
         updatedAt: Date.now(),
       }),
       deleteFact: async () => undefined,
-      sync: async () => ({ filePath: 'mock/memory.json', vaultMirrorPath: '_cuckCoDe/Memory.md', updatedAt: Date.now(), facts: [], projects: [], chats: [] }),
+      sync: async () => ({ filePath: 'mock/memory.json', vaultMirrorPath: '_cuckCoDe/00 - cuckCoDe.md', updatedAt: Date.now(), facts: [], projects: [], chats: [] }),
       onChanged: () => () => undefined,
     },
   };

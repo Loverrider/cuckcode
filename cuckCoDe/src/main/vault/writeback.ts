@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { LessonCategory, LessonDraft, TodoItem, VaultTurnContext } from '../../shared/types';
 import type { ChatMessage } from '../agent/chat-types';
 import type { FixedEvent } from './error-memory';
-import { slugify, writeNewNote, type LessonDir } from './vault-paths';
+import { MEMORY_PROJECTS_DIR, slugify, writeNewNote, type LessonDir } from './vault-paths';
 
 export const FIX_SUMMARY_MARKER = 'SCHEDA FIX';
 
@@ -39,6 +39,19 @@ export function linkTitlesFromTurn(turn: VaultTurnContext | null, max = 8): stri
     if (out.length >= max) break;
   }
   return out;
+}
+
+/** Path-form wikilink to the project hub: the form the hubs match on (`noteBelongsToProject`). */
+export function projectLinkValue(project: string, hub?: string): string {
+  return `[[${MEMORY_PROJECTS_DIR}/${hub ?? project}|${project.replace(/[[\]|#^]/g, ' ').trim() || project}]]`;
+}
+
+/** `progetto` (path-form wikilink to the project hub) + Obsidian tags, shared by Fix and Decision notes. */
+function projectLinkEntries(project: string, kind: 'fix' | 'decisione', hub?: string): Array<readonly [string, string | readonly string[]]> {
+  return [
+    ['progetto', projectLinkValue(project, hub)],
+    ['tags', ['cuckcode', `cuckcode/${kind}`]],
+  ];
 }
 
 const statText = (e: { added: number; deleted: number }) => `+${e.added} −${e.deleted}`;
@@ -103,6 +116,8 @@ export interface FixDraftInput {
   stack: readonly string[];
   /** Titles of the notes injected in the turn. */
   linkTitles: readonly string[];
+  /** Hub note base name (`_cuckCoDe/Projects/<hub>.md`); defaults to the project name. */
+  projectHub?: string;
   now?: Date;
 }
 
@@ -114,6 +129,8 @@ export function buildFixDraft(i: FixDraftInput): LessonDraft {
   const title = `Fix ${short}`;
   const fm = buildFrontmatter([
     ['type', 'fix'],
+    ['fonte', 'verificato'],
+    ...projectLinkEntries(i.project, 'fix', i.projectHub),
     ['error_signature', i.fixed.signature.text],
     ['error_key', i.fixed.signature.key],
     ['root_cause', i.rootCause],
@@ -153,6 +170,8 @@ export interface DecisionDraftInput {
   verifications: readonly string[];
   project: string;
   linkTitles: readonly string[];
+  /** Hub note base name (`_cuckCoDe/Projects/<hub>.md`); defaults to the project name. */
+  projectHub?: string;
   now?: Date;
 }
 
@@ -162,6 +181,8 @@ export function buildDecisionDraft(i: DecisionDraftInput): LessonDraft {
   const title = `Decisione ${i.goal.replace(/\s+/g, ' ').trim().slice(0, 70)}`;
   const fm = buildFrontmatter([
     ['type', 'decision'],
+    ['fonte', 'verificato'],
+    ...projectLinkEntries(i.project, 'decisione', i.projectHub),
     ['goal', i.goal.replace(/\s+/g, ' ').trim().slice(0, 300)],
     ['completed_at', now.toISOString()],
     ['project', i.project],
@@ -211,6 +232,7 @@ export function buildProposalDraft(i: ProposalInput): LessonDraft {
     ['type', 'proposal'],
     ['category', i.category],
     ['source', 'model-proposal'],
+    ['fonte', 'modello'],
     ['proposed_at', now.toISOString()],
     ['project', i.project],
     ['links', links],

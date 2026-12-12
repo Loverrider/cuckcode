@@ -35,6 +35,7 @@ import { InlineRows } from '../panels/DiffView';
 import { Button } from '../ui/Button';
 import { Ic } from '../ui/Ic';
 import { IconButton } from '../ui/IconButton';
+import { OpenInObsidian } from '../ui/OpenInObsidian';
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
   read_file: FileText,
@@ -279,7 +280,16 @@ export const AssistantBlock = memo(function AssistantBlock({ m }: { m: Assistant
 });
 
 export const SystemRow = memo(function SystemRow({ m }: { m: SystemMessage }) {
-  return <div className={cx('msg msg-system', `sys-${m.level}`)}>{m.text}</div>;
+  return (
+    <div className={cx('msg msg-system', `sys-${m.level}`)}>
+      {m.text}
+      {m.notePath && (
+        <div className="sys-note-action">
+          <OpenInObsidian path={m.notePath} />
+        </div>
+      )}
+    </div>
+  );
 });
 
 function StatusBadge({ status, durationMs }: { status: ToolStatus; durationMs: number | null }) {

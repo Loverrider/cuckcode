@@ -1,5 +1,5 @@
 // IPC registration: every CuckApi method -> ipcMain.handle, with argument validation, plus push broadcast.
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
 import { MODES } from '../shared/modes';
 import type { AppInfo, ApprovalDecision, MemoryCategory, MemoryScope, Mode, ThemeSetting, ThinkSetting, VaultArea } from '../shared/types';
 import type { AgentRunner } from './agent/agent-runner';
@@ -15,6 +15,7 @@ import type { TerminalService } from './services/terminal';
 import type { VoiceService } from './services/voice-service';
 import type { WorkspaceService } from './services/workspace';
 import { ALL_AREAS } from './vault/areas';
+import { openInObsidian } from './vault/obsidian-open';
 import type { VaultService } from './vault/vault-service';
 
 /** Sends a push event to every live renderer. */
@@ -221,6 +222,7 @@ export function registerIpc(d: IpcDeps): void {
     d.vault.readNote(vStr(p, 'path', 1024), heading === undefined || heading === null || heading === '' ? undefined : vStr(heading, 'heading', 300)),
   );
   handle('vault:getTurnContext', () => d.vault.getTurnContext());
+  handle('vault:openInObsidian', (p) => openInObsidian(d.vault.isActive() ? d.vault.getRoot() : null, vStr(p, 'path', 4096), (url) => shell.openExternal(url)));
   handle('vault:setPinned', (id, pinned) => d.vault.setPinned(vStr(id, 'id', 1200), vBool(pinned, 'pinned')));
   handle('vault:setExcluded', (id, excluded) => d.vault.setExcluded(vStr(id, 'id', 1200), vBool(excluded, 'excluded')));
   handle('vault:listLessons', () => d.vault.listLessons());
@@ -262,7 +264,7 @@ export function registerIpc(d: IpcDeps): void {
     const text = vStr(o.text, 'input.text', 1000);
     const scope = o.scope === undefined ? undefined : vEnum<MemoryScope>(o.scope, 'input.scope', ['global', 'project'] as const);
     const projectRoot = o.projectRoot === undefined || o.projectRoot === null || o.projectRoot === '' ? null : vStr(o.projectRoot, 'input.projectRoot', 1024);
-    const saved = await d.memory.addFact({ category, text, scope, projectRoot, pinned: true });
+    const saved = await d.memory.addFact({ category, text, scope, projectRoot, pinned: true, source: 'user' });
     d.agent.notifyMemoryFact(saved.category, saved.text);
     return saved;
   });

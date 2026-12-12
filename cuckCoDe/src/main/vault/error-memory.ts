@@ -2,8 +2,9 @@
 import { createHash } from 'node:crypto';
 import { tokenize } from './bm25';
 import type { IndexedNote, VaultIndex } from './indexer';
-import { fmString } from './markdown';
+import { fmString, isModelProposal } from './markdown';
 import { queryTokens } from './ranker';
+import { isGeneratedMemoryNote } from './vault-paths';
 
 export interface ErrorSignature {
   /** Normalized text of up to 3 error lines. */
@@ -85,7 +86,7 @@ function fixSignatureTokens(n: IndexedNote): string[] {
 export function lookupError(index: VaultIndex, sig: ErrorSignature, excluded: ReadonlySet<string> = new Set()): ErrorMatch | null {
   let best: { note: IndexedNote; kind: 'key' | 'jaccard'; score: number } | null = null;
   for (const n of index.notes.values()) {
-    if (excluded.has(n.path)) continue;
+    if (excluded.has(n.path) || isModelProposal(n.frontmatter)) continue; // a model proposal is never a verified fix
     const hasSig = fmString(n.frontmatter, 'error_signature') || fmString(n.frontmatter, 'error_key');
     if (!n.path.startsWith(FIXES_PREFIX) && !(hasSig && fmString(n.frontmatter, 'type') === 'fix')) continue;
     if (fmString(n.frontmatter, 'error_key') === sig.key) {
@@ -113,7 +114,9 @@ export function lookupError(index: VaultIndex, sig: ErrorSignature, excluded: Re
     limit: 8,
     accept: (uid) => {
       const s = index.getSection(uid);
-      return !!s && !excluded.has(s.notePath) && !s.notePath.startsWith('_cuckCoDe/Sessions/');
+      if (!s || excluded.has(s.notePath) || s.notePath.startsWith('_cuckCoDe/Sessions/') || isGeneratedMemoryNote(s.notePath)) return false;
+      const fm = index.notes.get(s.notePath)?.frontmatter;
+      return !fm || !isModelProposal(fm);
     },
   });
   for (const h of hits) {

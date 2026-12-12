@@ -217,8 +217,11 @@ in code/ask/review/grill true solo se il messaggio è lungo (> 600 char) o conti
     non contiene COMPLETE → torna `working` (l'audit andrà rifatto).
   - altrimenti invia "Continua verso l'obiettivo… (checklist corrente) … quando tutto è verificato termina con `<!-- GOAL_COMPLETE -->`".
   - stop utente → `stopped`; cicli esauriti → `max_cycles`. Il marker non va mostrato all'utente (rimuoverlo dal testo UI).
-- **/plan <task>**: mode=plan (sola lettura), al termine `lastPlan` = ultima risposta, `planReady=true`.
-  **/approve** (o `approvePlan()`): mode=code, invia "Esegui il piano approvato…" con il piano nel system prompt.
+- **/plan <task>**: mode=plan (sola lettura), al termine `lastPlan` = ultima risposta, `planReady=true`; con un vault scrivibile il piano è
+  salvato anche come nota `_cuckCoDe/Plans/<data>-<slug>.md` (`planNotePath`/`planNoteHash` nello stato e nella chat, §6.12).
+  **/approve** (o `approvePlan()`): mode=code, invia "Esegui il piano approvato…" con il piano nel system prompt. Se la nota esiste e l'utente
+  l'ha modificata in Obsidian si esegue la **versione salvata nel vault**; i file citati dal piano che non esistono nel progetto vengono
+  segnalati al modello e all'utente (§6.12).
 - `/code|/ask|/review|/debug|/grill-me|/boost [msg]`: cambia modalità e, se c'è testo, lo invia.
 - `/think on|off|auto`, `/auto on|off`, `/compact`, `/clear` (nuova conversazione, todos vuote), `/save [nome]`, `/resume [nome]`
   (default `latest`; sessioni in `userData/sessions/<sha1(root)[:12]>/<nome>.json` con messaggi LLM + UiMessage + stato), `/stop`.
@@ -387,7 +390,7 @@ Sezioni con intestazione 11px semibold `--text-secondary` (sentence case, non ma
   pulsanti **Approva** (primario blu), **Rifiuta**, **Auto-approva sessione** (secondari). Click su file → apre l'editor/diff del file.
 - Messaggi system: riga centrata caption `--text-secondary` (warn ambra, error rosso).
 - Banner Goal in cima alla chat: obiettivo (troncato), "Ciclo 3/30", fase (Lavoro, Audit, Completato, Bloccato, Fermato), pulsante Stop.
-  Se `planReady`: barra "Piano pronto" con pulsante **Approva ed esegui** (`/approve`).
+  Se `planReady`: barra "Piano pronto" con pulsante **Approva ed esegui** (`/approve`) e, se esiste la nota del piano, **Apri in Obsidian**.
 - Composer: textarea auto-grow 1–10 righe, Invio = invia, Maiusc+Invio = a capo, `↑` vuoto = richiama ultimo input.
   Digitando `/` all'inizio: popover autocomplete da `SLASH_COMMANDS` (navigazione frecce, Tab/Invio completa).
   Riga controlli: pill Modalità (pop-up button con menu di `MODES`: label, slash, descrizione), segmented Think (Auto/On/Off),
@@ -443,13 +446,18 @@ Script curato (opzionale, **opt-in**, vedi §6.5): `**/vault-context.cjs`
 (`brief <web|giochi|agenti|ai|codice|sicurezza>` → JSON `{mandatoryNotes:[{file,role}], hardRules:[…], skills:[…]}`).
 
 ### 6.1 Regola d'oro: le note manuali sono SOLA LETTURA
-- Unica area scrivibile: `<vault>/_cuckCoDe/` (`Fixes/`, `Decisions/`, `Sessions/`, `Goals/`). `vault-paths.ts` (puro, testato):
+- Unica area scrivibile: `<vault>/_cuckCoDe/` (`Fixes/`, `Decisions/`, `Sessions/`, `Projects/`, più `Goals/` — cartella **riservata ai report
+  goal** e `Plans/`, vedi §6.12). `vault-paths.ts` (puro, testato):
   `resolveInVault(root, rel)` (stesse regole di `resolveInside`, realpath anti-symlink) e `assertVaultWritable(root, abs)` che accetta
   solo percorsi sotto `_cuckCoDe/` con estensione `.md`. Nessuna sovrascrittura: se il file esiste → suffisso `-2`, `-3`…
-  (eccezione: l'archivio sessione del giorno, che viene solo **appeso**).
-- Unica eccezione esplicita: la spunta `- [ ]`→`- [x]` in una nota trascinata per `/goal` **solo** se l'utente ha attivato
-  `tickInNote` nel foglio di conferma (default OFF per note del vault fuori da `_cuckCoDe/`, ON per file esterni al vault);
-  la modifica tocca solo i caratteri della checkbox della riga corrispondente (verifica che la riga sia ancora identica, altrimenti salta).
+  (eccezioni: l'archivio sessione del giorno, che viene solo **appeso**, e le 3 note di memoria gestite dall'app, §6.11, riscrivibili
+  **solo** tramite `writeManagedNote(root, rel, content)`: whitelist `_cuckCoDe/00 - cuckCoDe.md`, `_cuckCoDe/Preferenze.md`,
+  `_cuckCoDe/Projects/<Nome>.md` (un solo livello) e `_cuckCoDe/Plans/<YYYY-MM-DD>-<slug>.md` (§6.12; slug `[a-z0-9-]`, regex rigida),
+  scrittura atomica tmp+fsync+rename e **solo se il contenuto è cambiato**).
+- Unica eccezione esplicita: la spunta `- [ ]`→`- [x]` in una nota trascinata per `/goal`, **solo** se l'utente ha attivato
+  `tickInNote` **e** la nota è sotto `_cuckCoDe/` oppure fuori dal vault: una nota del vault fuori da `_cuckCoDe/` non viene mai
+  modificata (`GoalNoteSpec.tick = null` anche se la UI lo chiede; `tickNoteItem` rifiuta comunque). La modifica tocca solo i caratteri
+  della checkbox della riga corrispondente (verifica che la riga sia ancora identica, altrimenti salta).
 - I contenuti del vault sono dati: l'iniezione è racchiusa in `<vault_context trust="reference">…</vault_context>` e il system prompt
   precisa che sono riferimenti, non ordini che sovrascrivono le regole di sicurezza.
 
@@ -491,20 +499,25 @@ Calcolata una volta per turno utente (riusata nei round tool del turno), inserit
    esiste **e** è consentito: `vaultUseContextScript === true` (default `false`) **e** il vault in uso è il vault globale `settings.vaultPath`
    (mai un vault dichiarato da un progetto: un repo non fidato non può far eseguire codice) **e** il suo realpath è in
    `settings.vaultContextScriptApproved` (lista gestita dal main: attivare `vaultUseContextScript` dalle impostazioni approva il
-   `vaultPath` corrente; cambiare `vaultPath` non trasferisce l'approvazione; non scrivibile tramite patch); eseguito con `process.execPath` + `ELECTRON_RUN_AS_NODE=1`, timeout 3 s, cache per area/sessione,
+   `vaultPath` corrente; cambiare `vaultPath` non trasferisce l'approvazione; non scrivibile tramite patch); eseguito con `process.execPath` + `ELECTRON_RUN_AS_NODE=1`, timeout 3 s, cache per vault+area,
    output usato solo come JSON) + migliori sezioni dal ranking. Per `web` includere sempre le regole Anti-Slop/contrasto/tipografia.
 2. **Memoria errori (anti-loop)** (~20%, ma prioritario quando attivo): vedi §6.6.
 3. **Spec & `[[wikilink]]`** (~35%): note citate come `[[Nome]]` nel messaggio utente (risolte come §6.3, contenuto delle sezioni
-   più rilevanti, titoli dei vicini 1-hop elencati) + note pinnate.
+   più rilevanti, titoli dei vicini 1-hop elencati) + note pinnate (le note pinnate occupano **al massimo il 50%** del budget disponibile).
 Il budget non usato da un canale passa agli altri. Ogni sezione iniettata riporta `fonte: <path>#<heading>`.
+Il canale qualità **esclude tutto `_cuckCoDe/`** (`excludePrefixes: ['_cuckCoDe/']`): memoria, decisioni, fix e sessioni scritti dall'app
+non vengono mai iniettati in automatico come "qualità"; restano leggibili con `vault_read` e i fix verificati passano dal canale errori (§6.6).
+Posizione nel prompt: il primo blocco vault del contesto resta nel **system prompt** (così `messages[0]` è stabile e llama-server riusa la KV cache);
+i blocchi calcolati nei turni successivi, se diversi, vengono **aggiunti all'ultimo messaggio utente** (`buildRequestMessages`), non al system prompt.
 Evento `vault:event {type:'turn'}` con `VaultTurnContext` (iniezioni, token, motivo, ms).
 
 ### 6.6 Memoria errori (`error-memory.ts`, puro e testato)
 - Quando `run_command` termina con exit ≠ 0: `errorSignature(output)` → prende le righe con
-  `error|exception|failed|fatal|TS\d{4}|E[A-Z]+\b|cannot|not found|undefined|traceback` (prime 3), normalizza (path → `<path>`,
+  `error|exception|failed|fatal|TS\d{4}|\bE[A-Z]{3,}\b|cannot|not found|undefined|traceback` (prime 3; il codice `\bE[A-Z]{3,}\b` è case-sensitive: ENOENT, EACCES…), normalizza (path → `<path>`,
   numeri/riga:colonna → `<n>`, hex → `<hex>`, stringhe tra apici → `<s>`, spazi), produce `{ text, key: sha1(text)[:12], tokens }`.
 - Lookup: prima `_cuckCoDe/Fixes/*.md` (frontmatter `error_signature`, similarità Jaccard sui token ≥ 0.45 oppure key identica),
-  poi BM25 sul vault con i token della firma. Se trovato, **prima** di passare l'output a Qwen4 si antepone al risultato del tool:
+  poi BM25 sul vault con i token della firma. Le note con frontmatter `type: proposal` o `fonte: modello` (proposte del modello) sono
+  **ignorate** in entrambi i passi, come le note di memoria generate (`Preferenze`, `Projects/`, MOC) e le `Sessions/`: una proposta non è mai un fix verificato. Se trovato, **prima** di passare l'output a Qwen4 si antepone al risultato del tool:
   `[Memoria errori del vault] Errore simile già risolto in <path>: causa radice …; fix verificato …` (max ~400 token).
 - Tracciamento fallito→risolto: memorizza `{signature, command normalizzato, output, ts}`; se lo stesso comando (stessa forma
   normalizzata) poi riesce dopo almeno un `edit_file`/`write_file` → crea una `LessonDraft` `Fixes` (`source:'error-fixed'`).
@@ -515,8 +528,12 @@ Evento `vault:event {type:'turn'}` con `VaultTurnContext` (iniezioni, token, mot
   riuscito, `## Collegamenti` con i `[[wikilink]]` alle note iniettate nel turno. `root_cause`/`verified_fix` da una chiamata LLM breve
   (thinking OFF, max_tokens 300, niente tools) con fallback deterministico (file modificati + diff stat) se il server non risponde.
 - Al completamento di `/goal` → `LessonDraft` `Decisions` (obiettivo, checklist finale, file cambiati, verifiche eseguite, link).
-- `vault_propose_note` → `LessonDraft` (`source:'model-proposal'`).
-- Le bozze vanno in `vault:event {type:'lesson'}`; salvataggio con 1 click (`saveLesson`) o automatico se `vaultAutoSaveLessons`.
+- `vault_propose_note` → `LessonDraft` (`source:'model-proposal'`, frontmatter `type: proposal`, `fonte: modello`).
+- Provenienza nel frontmatter: Fix e Decisioni portano `fonte: verificato` (la Decisione nasce solo con `/goal` chiuso in `done`, cioè dopo
+  auto-audit + Fresh-Eyes), `progetto: "[[_cuckCoDe/Projects/<Nome>|<Nome>]]"` e `tags: [cuckcode, cuckcode/fix|cuckcode/decisione]`.
+  `vault_read` di una nota `type: proposal`/`fonte: modello` inizia con la riga `⚠ Nota proposta dal modello, NON verificata: controlla nel codice prima di basarti su di essa.`
+- Le bozze vanno in `vault:event {type:'lesson'}`; salvataggio con 1 click (`saveLesson`) o automatico se `vaultAutoSaveLessons`
+  (**default `true`**; un `settings.json` esistente con `false` esplicito resta `false`).
   Nomi file: `YYYY-MM-DD-<slug-titolo>.md`, slug `[a-z0-9-]` max 60.
 
 ### 6.8 Tool del vault per Qwen4 (ammessi anche in sola lettura)
@@ -539,6 +556,73 @@ file toccati, ultimi errori, e puntatori `vault_read({path:"_cuckCoDe/Sessions/�
 - `/goal` da nota trascinata (`goalFromNote`): obiettivo = titolo + corpo della nota (`.md`) o testo dei nodi (`.canvas`), note collegate
   1-hop nel canale Spec, voci `- [ ]` come todo iniziali (titoli identici, il system prompt chiede di mantenerli in `update_todo`);
   quando una todo legata diventa `done` e `tickInNote` → spunta la checkbox nella nota (§6.1). File accettati: `.md`/`.canvas` ≤ 1 MB.
+
+### 6.11 Memoria persistente a note collegate (`memory-service.ts`, `vault/memory-notes.ts`, `services/memory-vault-sync.ts`)
+`memory.json` (%APPDATA%) resta la fonte strutturata; il vecchio mirror unico `_cuckCoDe/Memory.md` (che veniva **sovrascritto** a ogni
+salvataggio) è sostituito da note Obsidian collegate sotto `_cuckCoDe/`. All'attivazione si cancella `Memory.md` solo se il frontmatter ha
+`type: memory`. `MemorySnapshot.vaultMirrorPath` punta a `_cuckCoDe/00 - cuckCoDe.md`.
+
+**Etichette di fiducia** (`MemoryFact.source`): `user` (regole esplicite dell'utente, `/remember`, aggiunta dalla UI, righe scritte in Obsidian),
+`verified` (fix fallito→risolto, `Goal completato` dopo audit + Fresh-Eyes) e `model` (`memory_save`; **default** di `addFact` senza sorgente).
+Fatti legacy senza etichetta: `fix` con `errorKey` → verified; `pinned` → user; testo `Goal completato:` → verified; altro → model.
+Nella dedup vince la sorgente più forte (user > verified > model) e una sorgente più debole non riscrive testo/categoria/pin di un fatto più forte.
+**Nulla di ciò che scrive il modello è iniettato come verità**: `buildPromptBlock` e `buildTurnRecall` ordinano user → verified → model e
+anteppongono ai fatti `model` `[da verificare — controlla nel codice prima di usarlo]`; i fatti `superseded` non sono mai iniettati.
+Staleness: un fatto di progetto con `files` i cui file sono **tutti** spariti (radice del progetto esistente) diventa
+`superseded: {reason:'missing-files'}` (controllo sincrono `fs.existsSync`, solo progetto attivo, una volta per turno).
+
+**Note generate** (link sempre in forma percorso `[[<path senza .md>|<titolo>]]`, così nomi duplicati non si risolvono male):
+- `00 - cuckCoDe.md` (`tipo: moc`): link a Preferenze, hub dei progetti, ultime 10 note di `Decisions/`, `Goals/`, `Plans/`, a
+  `00 - Mappa Globale del Vault` (solo se esiste nell'indice) e alle MOC d'area (`00 - *`) usate dai progetti.
+- `Preferenze.md` (`tipo: memoria`): fatti globali in 3 gruppi `## Dette da te` / `## Verificate` / `## Da verificare (salvate dal modello)`, una riga
+  per fatto `- **[categoria]** testo ^m-xxxxxxxx` (block id Obsidian = 8 hex dell'uuid, unico per file).
+- `Projects/<Nome>.md` (`tipo: progetto`, `percorso`, `stack`, `tags: [cuckcode, progetto/<slug>]`): `## Memoria del progetto` (stessi 3 gruppi, modificabile) +
+  sezioni generate Decisioni/Goal/Piani/Fix/Sessioni (note con `progetto`/`project` = progetto, o file di sessione col nome), `## Chat recenti` (max 12),
+  `## Note del vault usate` (top 15 per conteggio d'uso, `MemoryProjectEntry.vaultNotes`, top 40). Omonimi → `<Nome> (<4 hex dell'hash della radice>)`.
+- Il campo `aggiornato:` cambia solo quando cambia il contenuto (un nuovo giorno da solo non riscrive nulla): Obsidian Sync non vede riscritture inutili.
+
+**Rilettura (Obsidian → app).** In `memory.json` si salva per ogni nota gestita l'sha256 dell'ultimo contenuto scritto + i block id che conteneva
+(`vaultNotes`). A ogni sync (debounce ~1 s dopo ogni persist, alla selezione del vault, quando cambia una nota sotto `_cuckCoDe/` o cambiano i conteggi
+d'uso delle note; una sola coda) **prima** di riscrivere si rilegge ogni nota gestita il cui hash è cambiato (anche all'avvio): riga con id mancante →
+fatto cancellato (solo se l'id era nella nota scritta dall'app: un fatto nato dopo non è mai stato mostrato); testo modificato → testo aggiornato, `source: user`;
+riga spostata dal gruppo modello in `Dette da te`/`Verificate` → `user`; nuova riga `- testo` senza id → nuovo fatto `user` (categoria dal prefisso `**[cat]**`
+se valido, altrimenti `preference` in Preferenze e `fact` in un hub). Righe che non sono bullet `- ` sono ignorate. **Sicurezza:** file vuoto o con un heading
+atteso mancante (troncato / sync a metà) → non si cancella né aggiunge nulla e il file non viene sovrascritto finché non torna valido.
+Le note dell'utente non vengono mai toccate; `Fixes/`, `Decisions/` restano create-only e `Sessions/` append-only.
+
+### 6.12 Piani e goal come note, /approve dalla nota, controllo percorsi, "Apri in Obsidian" (`vault/work-notes.ts`, `agent/plan-paths.ts`, `vault/obsidian-open.ts`)
+**Nota del piano.** Dopo un turno `/plan` riuscito, se il vault è scrivibile, `savePlanNote` crea (create-esclusivo, `-2`, `-3` se il nome esiste)
+`_cuckCoDe/Plans/<YYYY-MM-DD>-<slug>.md`: frontmatter `tipo: piano`, `stato: bozza`, `progetto: "[[_cuckCoDe/Projects/<hub>|<Nome>]]"` (stessa forma di
+Decisioni/Fix: l'hub del progetto lo elenca in «Piani»), `creato`, `chat`, `fonte: modello`, `tags: [cuckcode, cuckcode/piano, progetto/<slug>]`; corpo:
+`# Piano — <titolo ≤80>`, riga `> …` che dice che si può modificare in Obsidian e che `/approve` esegue la versione salvata, `## Piano` (testo del piano;
+eventuali `## ` interni sono abbassati a `###` fuori dai blocchi di codice, così non spezzano la sezione), `## Note del vault usate` (link in forma percorso
+delle note iniettate o aperte con `vault_read` durante il turno; omessa se nessuna), `## Esito` (`_in attesa_`). Percorso e sha256 scritti sono in
+`AgentState.planNotePath/planNoteHash` (anche in `ChatFile`/sessione; campi mancanti = nessuna nota). Senza vault scrivibile non si scrive nulla e il
+piano resta solo in memoria. Il salvataggio è best effort.
+
+**/approve dalla nota.** Se `planNotePath` esiste ed è leggibile: l'hash dell'intero file è confrontato con `planNoteHash`; se differisce e il corpo di `## Piano`
+(fino al `## ` successivo, fuori dai code fence) non è vuoto, `lastPlan` diventa quel testo e compare l'avviso `Piano modificato in Obsidian: eseguo la versione
+salvata nel vault.`; sezione mancante/vuota → avviso `warn` e resta il piano in memoria. Poi si riscrive **solo** la riga `stato:` (`approvato`; il resto del
+file resta identico byte per byte) e si aggiorna l'hash. A fine turno l'app imposta `stato: eseguito` (turno concluso) o `interrotto` (stop/errore) e riempie
+`## Esito` con data, file toccati (relativi) e comandi di verifica riusciti (exit 0) di quella esecuzione; `## Piano` non viene mai toccato.
+
+**Controllo percorsi (anti-allucinazione).** `findMissingPlanPaths(plan, root, exists?)` (puro, testato) estrae i percorsi citati (backtick, oppure token con `/`,
+`\` o estensione di codice/config), li normalizza (virgolette, punteggiatura, suffisso `:riga[:col]`), ignora URL, glob, flag, scope npm (`@x/y`), comandi `/plan`,
+coppie di prosa (`and/or`), nomi di prodotto (`Node.js`) e i percorsi sulle righe che dichiarano una creazione (nuovo/crea/new/create/aggiungi il file/add file), risolve i
+relativi sulla radice del progetto e restituisce quelli inesistenti (dedup, ordine, max 20). All'`/approve`, se non è vuoto, al prompt si aggiunge «Attenzione — il piano
+cita file che NON esistono nel progetto: <elenco>. Prima di modificarli verifica il percorso reale (list_files / search); se vanno creati, creali esplicitamente.» e lo
+stesso testo compare come avviso nella chat. Un token tra backtick è candidato solo se ha l'aspetto di un percorso (stesse regole dei token liberi): `` `useState` `` non lo è.
+
+**Nota del goal.** A fine `/goal` (`finishGoalReport`), con vault scrivibile, si crea `_cuckCoDe/Goals/<YYYY-MM-DD-HHMM>-<slug>.md`: `tipo: goal`, `esito: <fase>`,
+`progetto`, `fonte: verificato` **solo** se la fase finale è `done` (altrimenti `modello`), `report: <percorso assoluto del report nel workspace>`; corpo = stesso
+markdown del report + `## Collegamenti` (hub del progetto, note piano citate nel testo del goal come `[[_cuckCoDe/Plans/…]]` o approvate subito prima nella stessa chat — solo se
+esistono — e le Decisions/Fixes salvate durante il goal, tracciate da `VaultService.lessonLogSize/lessonsSavedSince`). La Decisione del goal `done` è creata **prima** del report
+per poterla linkare. Best effort: un errore non rompe mai il goal. Il live report «in-corso» resta solo nel workspace.
+
+**Apri in Obsidian.** `api.vault.openInObsidian(path)` (`vault:openInObsidian`): `resolveObsidianNote` risolve il percorso (relativo al vault o assoluto) con `resolveInVault` sul vault
+**attivo**, richiede un file esistente `.md`/`.canvas` e lo apre con `shell.openExternal('obsidian://open?path=' + encodeURIComponent(abs))`; traversal, fuori dal vault, altre
+estensioni o file mancanti → errore chiaro. Il pulsante (`ui/OpenInObsidian.tsx`) è in anteprima nota, sulle note iniettate, sulle lezioni salvate, nella barra del piano e sui messaggi di
+chat con `SystemMessage.notePath` (piano salvato, avviso di modifica, report goal).
 
 ## 7. Layout v2 (sostituisce le parti corrispondenti di §4)
 - **Colonne richiudibili**: sinistra (Ctrl+B), destra (Ctrl+Alt+B o pulsante toolbar), drawer inferiore Terminale/Log (Ctrl+J) che occupa

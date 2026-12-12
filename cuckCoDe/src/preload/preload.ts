@@ -122,6 +122,7 @@ const api = {
     suggest: (prefix) => invoke('vault', 'suggest', prefix),
     readNote: (path, heading) => invoke('vault', 'readNote', path, heading),
     getTurnContext: () => invoke('vault', 'getTurnContext'),
+    openInObsidian: (path) => invoke('vault', 'openInObsidian', path),
     setPinned: (id, pinned) => invoke('vault', 'setPinned', id, pinned),
     setExcluded: (id, excluded) => invoke('vault', 'setExcluded', id, excluded),
     listLessons: () => invoke('vault', 'listLessons'),

@@ -47,7 +47,7 @@ export const DEFAULT_SETTINGS: Settings = {
   vaultEnabled: true,
   vaultPath: defaultVaultPath(),
   vaultByProject: {},
-  vaultAutoSaveLessons: false,
+  vaultAutoSaveLessons: true,
   vaultLosslessCompact: true,
   vaultUseContextScript: false,
   vaultContextScriptApproved: [],

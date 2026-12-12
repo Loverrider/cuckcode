@@ -197,7 +197,7 @@ function rankedItems(input: InjectInput, mandatory: Set<string>, taken: Set<stri
     stack: input.stack,
     excluded,
     mandatory,
-    excludePrefixes: ['_cuckCoDe/Sessions/', '_cuckCoDe/Fixes/'],
+    excludePrefixes: ['_cuckCoDe/'], // the app's own notes (memory, fixes, sessions) are never auto-injected as quality context
     limit: 40,
   });
   const perNote = new Map<string, number>();

@@ -107,6 +107,11 @@ export function fmString(data: Frontmatter, key: string): string {
   return typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : '';
 }
 
+/** Notes written by the model and never verified (`type: proposal` or `fonte: modello`): never treated as verified knowledge. */
+export function isModelProposal(data: Frontmatter): boolean {
+  return fmString(data, 'type').trim().toLowerCase() === 'proposal' || fmString(data, 'fonte').trim().toLowerCase() === 'modello';
+}
+
 // ---------------------------------------------------------------- sections
 export interface RawSection {
   heading: string | null;

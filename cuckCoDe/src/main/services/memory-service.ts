@@ -1,5 +1,5 @@
 // Persistent cross-project & cross-chat memory: structured JSON source of truth (`memory.json`)
-// + automatic human-readable Markdown mirror in `<vault>/_cuckCoDe/Memory.md` when Vault Brain is writable.
+// + linked, trust-labelled Obsidian notes under `<vault>/_cuckCoDe/` (see MemoryVaultSync / vault/memory-notes.ts).
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -13,16 +13,17 @@ import type {
   MemoryScope,
   MemorySearchHit,
   MemorySnapshot,
+  MemorySource,
   ToolMessage,
   UserMessage,
 } from '../../shared/types';
 import { detectStackTerms } from '../vault/areas';
 import { tokenize } from '../vault/bm25';
 import { errorSignature, jaccard, JACCARD_THRESHOLD } from '../vault/error-memory';
-import { assertVaultWritable, resolveInVault } from '../vault/vault-paths';
+import { assignHubNames, isMemoryCategory, MEMORY_CATEGORIES, sourceOf } from '../vault/memory-notes';
 import { isValidChatId, normalizeProjectKey, projectDirName, sameProject, type ChatFile } from './chat-store';
 
-export const MEMORY_CATEGORIES: readonly MemoryCategory[] = ['preference', 'decision', 'architecture', 'convention', 'fact', 'fix'];
+export { MEMORY_CATEGORIES };
 const MAX_FACTS = 600;
 const MAX_CHATS = 600;
 const MAX_PROJECTS = 150;
@@ -30,7 +31,10 @@ const MAX_FACT_CHARS = 600;
 const MAX_SUMMARY_CHARS = 520;
 const MAX_READ_CHAT_CHARS = 8500;
 const DEDUP_JACCARD_THRESHOLD = 0.72;
-const VAULT_MIRROR_REL = '_cuckCoDe/Memory.md';
+const MAX_VAULT_NOTES = 40;
+const STALE_CHECK_MS = 3000;
+const MODEL_FACT_LABEL = '[da verificare — controlla nel codice prima di usarlo]';
+const SOURCE_RANK: Record<MemorySource, number> = { user: 0, verified: 1, model: 2 };
 
 interface MemoryFile {
   version: 1;
@@ -38,6 +42,14 @@ interface MemoryFile {
   facts: MemoryFact[];
   projects: MemoryProjectEntry[];
   chats: MemoryChatEntry[];
+  /** Last content written for each managed Vault note (vault-relative path): used to detect edits made in Obsidian. */
+  vaultNotes?: Record<string, VaultNoteRecord>;
+}
+
+/** sha256 of the note as last written by the app + the block ids of the facts it contained (only those can be "deleted" by the user). */
+export interface VaultNoteRecord {
+  hash: string;
+  ids: string[];
 }
 
 export interface MemoryServiceOptions {
@@ -45,11 +57,25 @@ export interface MemoryServiceOptions {
   filePath: string;
   /** Optional directory containing `<sha1>/<chatId>.json` files to index automatically. */
   chatsDir?: string;
-  /** Optional active vault provider for writing the Markdown mirror under `_cuckCoDe/Memory.md`. */
-  getVault?: () => { root: string | null; writable: boolean };
   /** Known project roots from settings (used during full sync). */
   getKnownProjects?: () => string[];
   onChanged?: () => void;
+  /** Called (without a write) when Vault note usage counts changed: the Vault sync batches them into its debounced run. */
+  onVaultNotesUsed?: () => void;
+}
+
+export interface AddFactInput {
+  category?: unknown;
+  text: string;
+  scope?: MemoryScope;
+  projectRoot?: string | null;
+  sourceChatId?: string | null;
+  errorKey?: string;
+  errorSignature?: string;
+  files?: readonly string[];
+  pinned?: boolean;
+  /** Trust label. Omitted = 'model'. */
+  source?: MemorySource;
 }
 
 function emptyFile(): MemoryFile {
@@ -61,8 +87,39 @@ function squash(s: string, max: number): string {
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 
-function isCategory(v: unknown): v is MemoryCategory {
-  return typeof v === 'string' && (MEMORY_CATEGORIES as readonly string[]).includes(v);
+const isCategory = isMemoryCategory;
+
+/** Trust label for facts saved before labels existed: conservative, only flows we know were verified/explicit keep their rank. */
+function legacySource(f: MemoryFact): MemorySource {
+  if (f.category === 'fix' && f.errorKey) return 'verified';
+  if (f.pinned) return 'user';
+  if (f.text.startsWith('Goal completato:')) return 'verified';
+  return 'model';
+}
+
+function cleanFact(f: MemoryFact): MemoryFact {
+  const out: MemoryFact = { ...f };
+  if (out.source !== 'user' && out.source !== 'verified' && out.source !== 'model') out.source = legacySource(out);
+  const sup = out.superseded;
+  if (sup && !((sup.reason === 'missing-files' || sup.reason === 'user') && typeof sup.at === 'number')) delete out.superseded;
+  return out;
+}
+
+function cleanVaultNotes(v: unknown): Record<string, number> | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const entries = Object.entries(v as Record<string, unknown>).filter(([k, n]) => k.length > 0 && typeof n === 'number' && Number.isFinite(n) && n > 0);
+  return entries.length ? Object.fromEntries(entries.slice(0, MAX_VAULT_NOTES)) as Record<string, number> : undefined;
+}
+
+function cleanVaultRecords(v: unknown): Record<string, VaultNoteRecord> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const out: Record<string, VaultNoteRecord> = {};
+  for (const [k, r] of Object.entries(v as Record<string, unknown>)) {
+    const rec = r as Partial<VaultNoteRecord> | null;
+    if (!k.startsWith('_cuckCoDe/') || !rec || typeof rec.hash !== 'string' || !/^[0-9a-f]{64}$/.test(rec.hash) || !Array.isArray(rec.ids)) continue;
+    out[k] = { hash: rec.hash, ids: rec.ids.filter((i): i is string => typeof i === 'string' && /^m-[0-9a-f]{8}$/.test(i)) };
+  }
+  return out;
 }
 
 function stripAgentBanners(output: string): string {
@@ -188,6 +245,8 @@ export class MemoryService {
   private data: MemoryFile;
   private writeQueue: Promise<unknown> = Promise.resolve();
   private lastMirrorPath: string | null = null;
+  private vaultNotesDirty = false;
+  private readonly lastStaleCheck = new Map<string, number>();
 
   constructor(private readonly opts: MemoryServiceOptions) {
     this.data = this.loadSync();
@@ -200,9 +259,19 @@ export class MemoryService {
       return {
         version: 1,
         updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-        facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => f && typeof f.id === 'string' && typeof f.text === 'string').slice(0, MAX_FACTS) : [],
-        projects: Array.isArray(raw.projects) ? raw.projects.filter((p) => p && typeof p.root === 'string').slice(0, MAX_PROJECTS) : [],
+        facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => f && typeof f.id === 'string' && typeof f.text === 'string').slice(0, MAX_FACTS).map(cleanFact) : [],
+        projects: Array.isArray(raw.projects)
+          ? raw.projects
+              .filter((p) => p && typeof p.root === 'string')
+              .slice(0, MAX_PROJECTS)
+              .map((p) => {
+                const { vaultNotes: _drop, ...rest } = p;
+                const vaultNotes = cleanVaultNotes(p.vaultNotes);
+                return { ...rest, ...(vaultNotes ? { vaultNotes } : {}) };
+              })
+          : [],
         chats: Array.isArray(raw.chats) ? raw.chats.filter((c) => c && typeof c.chatId === 'string').slice(0, MAX_CHATS) : [],
+        vaultNotes: cleanVaultRecords(raw.vaultNotes),
       };
     } catch {
       return emptyFile();
@@ -215,23 +284,21 @@ export class MemoryService {
       vaultMirrorPath: this.lastMirrorPath,
       updatedAt: this.data.updatedAt,
       facts: this.data.facts.map((f) => ({ ...f })),
-      projects: this.data.projects.map((p) => ({ ...p, stack: [...p.stack], keyFiles: [...p.keyFiles] })),
+      projects: this.data.projects.map((p) => ({ ...p, stack: [...p.stack], keyFiles: [...p.keyFiles], ...(p.vaultNotes ? { vaultNotes: { ...p.vaultNotes } } : {}) })),
       chats: this.data.chats.map((c) => ({ ...c, filesTouched: [...c.filesTouched] })),
     };
   }
 
-  /** Adds (or semantically deduplicates/updates) a persistent memory fact. */
-  async addFact(input: {
-    category?: unknown;
-    text: string;
-    scope?: MemoryScope;
-    projectRoot?: string | null;
-    sourceChatId?: string | null;
-    errorKey?: string;
-    errorSignature?: string;
-    files?: readonly string[];
-    pinned?: boolean;
-  }): Promise<MemoryFact> {
+  /** Adds (or semantically deduplicates/updates) a persistent memory fact. `source` defaults to 'model' (never trusted by default). */
+  async addFact(input: AddFactInput): Promise<MemoryFact> {
+    const fact = this.upsertFact(input);
+    await this.persist();
+    return { ...fact };
+  }
+
+  /** In-memory add/dedup (no persist): the stronger trust label (user > verified > model) wins when a fact is updated. */
+  private upsertFact(input: AddFactInput): MemoryFact {
+    const source: MemorySource | undefined = input.source;
     const clean = squash(String(input.text ?? ''), MAX_FACT_CHARS);
     if (!clean) throw new Error('Testo della memoria vuoto.');
     const category: MemoryCategory = isCategory(input.category) ? input.category : 'fact';
@@ -265,8 +332,10 @@ export class MemoryService {
     }
 
     if (existing) {
-      existing.category = category;
-      if (!exactMatch) existing.text = clean;
+      // A weaker source (e.g. the model) never rewrites the text/category/pin of a fact vouched for by a stronger one.
+      const weaker = SOURCE_RANK[source ?? 'model'] > SOURCE_RANK[sourceOf(existing)];
+      if (!weaker) existing.category = category;
+      if (!exactMatch && !weaker) existing.text = clean;
       existing.updatedAt = now;
       existing.hitCount = (existing.hitCount ?? 1) + 1;
       existing.lastUsedAt = now;
@@ -274,9 +343,10 @@ export class MemoryService {
       if (input.errorKey) existing.errorKey = input.errorKey;
       if (input.errorSignature) existing.errorSignature = input.errorSignature;
       if (files?.length) existing.files = [...new Set([...files, ...(existing.files ?? [])])].slice(0, 12);
-      if (input.pinned !== undefined) existing.pinned = input.pinned;
-      await this.persist();
-      return { ...existing };
+      if (input.pinned !== undefined && !weaker) existing.pinned = input.pinned;
+      if (source && SOURCE_RANK[source] < SOURCE_RANK[sourceOf(existing)]) existing.source = source;
+      else if (!existing.source) existing.source = source ?? 'model';
+      return existing;
     }
 
     const fact: MemoryFact = {
@@ -290,6 +360,7 @@ export class MemoryService {
       updatedAt: now,
       hitCount: 1,
       lastUsedAt: now,
+      source: source ?? 'model',
       ...(input.errorKey ? { errorKey: input.errorKey } : {}),
       ...(input.errorSignature ? { errorSignature: input.errorSignature } : {}),
       ...(files?.length ? { files } : {}),
@@ -301,8 +372,7 @@ export class MemoryService {
       this.data.facts.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt));
       this.data.facts.length = MAX_FACTS;
     }
-    await this.persist();
-    return { ...fact };
+    return fact;
   }
 
   /** Stores a verified error -> fix lesson directly in persistent memory (works even without an Obsidian Vault). */
@@ -328,6 +398,7 @@ export class MemoryService {
       errorKey: input.errorKey,
       errorSignature: input.errorSignature,
       files: input.files,
+      source: 'verified',
     });
   }
 
@@ -337,7 +408,7 @@ export class MemoryService {
     if (!sig) return null;
     let best: { fact: MemoryFact; score: number } | null = null;
     for (const f of this.data.facts) {
-      if (f.category !== 'fix') continue;
+      if (f.category !== 'fix' || f.superseded) continue;
       const projBonus =
         activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 0.15 : f.scope === 'global' ? 0.05 : 0;
       if (f.errorKey && f.errorKey === sig.key) {
@@ -357,7 +428,8 @@ export class MemoryService {
     best.fact.hitCount = (best.fact.hitCount ?? 1) + 1;
     best.fact.lastUsedAt = Date.now();
     const where = best.fact.projectRoot ? path.basename(best.fact.projectRoot) : 'globale';
-    const text = squash(`[Memoria errori persistente · ${where}] ${best.fact.text}`, 1000);
+    const label = sourceOf(best.fact) === 'model' ? `${MODEL_FACT_LABEL} ` : '';
+    const text = squash(`[Memoria errori persistente · ${where}] ${label}${best.fact.text}`, 1000);
     return { fact: { ...best.fact }, text };
   }
 
@@ -438,6 +510,7 @@ export class MemoryService {
     const hits: MemorySearchHit[] = [];
 
     for (const f of this.data.facts) {
+      if (f.superseded) continue;
       const projBoost = f.scope === 'global' ? 1.15 : activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 1.35 : 0.9;
       const s = scoreText(terms, `${f.category} ${f.text} ${f.projectRoot ?? ''}`, projBoost);
       if (s > 0) {
@@ -500,6 +573,8 @@ export class MemoryService {
       fact: 2,
     };
     return [...facts].sort((a, b) => {
+      const tierDiff = SOURCE_RANK[sourceOf(a)] - SOURCE_RANK[sourceOf(b)];
+      if (tierDiff) return tierDiff;
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
       if (pinDiff) return pinDiff;
       const scoreA = (catWeight[a.category] ?? 1) + Math.min(4, (a.hitCount ?? 1) * 0.5);
@@ -510,10 +585,10 @@ export class MemoryService {
   }
 
   private basePromptSelection(activeProjectRoot: string | null, currentChatId?: string | null) {
-    const globalFacts = this.sortFactsForPrompt(this.data.facts.filter((f) => f.scope === 'global')).slice(0, 10);
+    const globalFacts = this.sortFactsForPrompt(this.data.facts.filter((f) => f.scope === 'global' && !f.superseded)).slice(0, 10);
     const projectFacts = activeProjectRoot
       ? this.sortFactsForPrompt(
-          this.data.facts.filter((f) => f.scope === 'project' && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot)),
+          this.data.facts.filter((f) => f.scope === 'project' && !f.superseded && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot)),
         ).slice(0, 12)
       : [];
     const recentProjectChats = activeProjectRoot
@@ -529,6 +604,7 @@ export class MemoryService {
 
   /** Compact `<agent_memory>` context block injected once into the stable system prompt (~400-750 tokens max). */
   buildPromptBlock(activeProjectRoot: string | null, currentChatId?: string | null): string {
+    this.refreshStaleness(activeProjectRoot, false);
     const { globalFacts, projectFacts, recentProjectChats, otherProjects } = this.basePromptSelection(activeProjectRoot, currentChatId);
     if (!globalFacts.length && !projectFacts.length && !recentProjectChats.length && !otherProjects.length) return '';
 
@@ -538,13 +614,13 @@ export class MemoryService {
     ];
     if (globalFacts.length) {
       lines.push('Preferenze e fatti globali:');
-      for (const f of globalFacts) lines.push(`- [${f.category}] ${f.text}`);
+      for (const f of globalFacts) lines.push(`- ${this.factPrefix(f)}[${f.category}] ${f.text}`);
     }
     if (projectFacts.length) {
       lines.push('Memoria del progetto attivo:');
       for (const f of projectFacts) {
         const files = f.files?.length ? ` (file: ${f.files.slice(0, 3).join(', ')})` : '';
-        lines.push(`- [${f.category}] ${f.text}${files}`);
+        lines.push(`- ${this.factPrefix(f)}[${f.category}] ${f.text}${files}`);
       }
     }
     if (recentProjectChats.length) {
@@ -579,6 +655,7 @@ export class MemoryService {
     const q = [query, ...activeFiles].join(' ').trim();
     const terms = tokenize(q);
     if (terms.length === 0) return '';
+    this.refreshStaleness(activeProjectRoot, true);
 
     const base = this.basePromptSelection(activeProjectRoot, currentChatId);
     const baseFactIds = new Set([...base.globalFacts, ...base.projectFacts].map((f) => f.id));
@@ -587,7 +664,7 @@ export class MemoryService {
 
     const extraFacts: Array<{ fact: MemoryFact; score: number }> = [];
     for (const f of this.data.facts) {
-      if (baseFactIds.has(f.id)) continue;
+      if (baseFactIds.has(f.id) || f.superseded) continue;
       let boost = f.scope === 'global' ? 1.1 : activeProjectRoot && f.projectRoot && sameProject(f.projectRoot, activeProjectRoot) ? 1.45 : 0.85;
       if (f.category === 'fix' || f.category === 'architecture' || f.category === 'decision') boost += 0.2;
       const fileHit = Boolean(f.files?.some((ff) => activeFileSet.has(path.basename(ff).toLowerCase())));
@@ -611,7 +688,10 @@ export class MemoryService {
     }
     extraChats.sort((a, b) => b.score - a.score || b.chat.updatedAt - a.chat.updatedAt);
 
-    const topFacts = extraFacts.slice(0, 5);
+    const topFacts = extraFacts
+      .slice(0, 5)
+      .map((e, i) => ({ ...e, i }))
+      .sort((a, b) => SOURCE_RANK[sourceOf(a.fact)] - SOURCE_RANK[sourceOf(b.fact)] || a.i - b.i);
     const topChats = extraChats.slice(0, 3);
     if (topFacts.length === 0 && topChats.length === 0) return '';
 
@@ -621,7 +701,7 @@ export class MemoryService {
       fact.hitCount = (fact.hitCount ?? 1) + 1;
       fact.lastUsedAt = now;
       const files = fact.files?.length ? ` (file: ${fact.files.slice(0, 3).join(', ')})` : '';
-      lines.push(`- [${fact.category}] ${fact.text}${files}`);
+      lines.push(`- ${this.factPrefix(fact)}[${fact.category}] ${fact.text}${files}`);
     }
     for (const { chat } of topChats) {
       const day = new Date(chat.updatedAt).toISOString().slice(0, 10);
@@ -758,7 +838,9 @@ export class MemoryService {
       .map((h, i) => {
         const day = new Date(h.updatedAt).toISOString().slice(0, 10);
         const chatTag = h.kind === 'chat' && h.chatId ? ` [chat_id=${h.chatId}]` : '';
-        return `${i + 1}. [${h.kind}] ${h.title}${chatTag} (${day})\n   ${h.text}`;
+        const fact = h.kind === 'fact' ? this.data.facts.find((f) => f.id === h.id) : undefined;
+        const label = fact && sourceOf(fact) === 'model' ? `${MODEL_FACT_LABEL} ` : '';
+        return `${i + 1}. [${h.kind}] ${h.title}${chatTag} (${day})\n   ${label}${h.text}`;
       })
       .join('\n');
   }
@@ -787,6 +869,124 @@ export class MemoryService {
         return `${i + 1}. [${c.projectName}] ${day} [chat_id=${c.chatId}] — ${c.title} (${c.messageCount} msg)${files}\n   ${c.summary}${fails}`;
       })
       .join('\n');
+  }
+
+  // ------------------------------------------------------------ trust labels & staleness
+  private factPrefix(f: MemoryFact): string {
+    return sourceOf(f) === 'model' ? `${MODEL_FACT_LABEL} ` : '';
+  }
+
+  /**
+   * Marks project facts as superseded when ALL their files are gone while the project root still exists
+   * (a missing/unmounted root proves nothing). Sync fs.existsSync, only the active project, throttled unless `force` (once per turn).
+   */
+  private refreshStaleness(activeProjectRoot: string | null, force: boolean): void {
+    if (!activeProjectRoot) return;
+    const key = normalizeProjectKey(activeProjectRoot);
+    const now = Date.now();
+    if (!force && now - (this.lastStaleCheck.get(key) ?? 0) < STALE_CHECK_MS) return;
+    this.lastStaleCheck.set(key, now);
+    if (!fs.existsSync(activeProjectRoot)) return;
+    let changed = false;
+    for (const f of this.data.facts) {
+      if (f.superseded || f.scope !== 'project' || !f.files?.length || !f.projectRoot || !sameProject(f.projectRoot, activeProjectRoot)) continue;
+      if (f.files.every((rel) => !fs.existsSync(path.resolve(activeProjectRoot, rel)))) {
+        f.superseded = { reason: 'missing-files', at: now };
+        changed = true;
+      }
+    }
+    if (changed) void this.persist().catch(() => undefined);
+  }
+
+  // ------------------------------------------------------------ Vault notes support (see MemoryVaultSync)
+  setVaultMirrorPath(rel: string | null): void {
+    this.lastMirrorPath = rel;
+  }
+
+  getVaultNoteRecords(): Record<string, VaultNoteRecord> {
+    return Object.fromEntries(Object.entries(this.data.vaultNotes ?? {}).map(([k, r]) => [k, { hash: r.hash, ids: [...r.ids] }]));
+  }
+
+  /** Records what was last written to the managed notes (no listener notification: it must not retrigger the sync). */
+  async setVaultNoteRecords(patch: Record<string, VaultNoteRecord>): Promise<void> {
+    const cur = this.data.vaultNotes ?? {};
+    const same = (a: VaultNoteRecord | undefined, b: VaultNoteRecord) => !!a && a.hash === b.hash && a.ids.length === b.ids.length && a.ids.every((x, i) => x === b.ids[i]);
+    if (Object.entries(patch).every(([k, r]) => same(cur[k], r))) return;
+    this.data.vaultNotes = { ...cur, ...patch };
+    await this.persist(true);
+  }
+
+  /** Applies edits read back from an Obsidian note in one persist (deletes, then updates, then adds). Returns true when something changed. */
+  async applyVaultEdits(
+    target: { scope: 'global' } | { scope: 'project'; projectRoot: string },
+    plan: { deletes: readonly string[]; updates: ReadonlyArray<{ id: string; text?: string; category?: MemoryCategory; source?: MemorySource }>; adds: ReadonlyArray<{ text: string; category: MemoryCategory; source: MemorySource }> },
+  ): Promise<boolean> {
+    let changed = false;
+    if (plan.deletes.length) {
+      const del = new Set(plan.deletes);
+      const before = this.data.facts.length;
+      this.data.facts = this.data.facts.filter((f) => !del.has(f.id));
+      changed = this.data.facts.length !== before;
+    }
+    const now = Date.now();
+    for (const u of plan.updates) {
+      const f = this.data.facts.find((x) => x.id === u.id);
+      if (!f) continue;
+      if (u.text !== undefined) f.text = squash(u.text, MAX_FACT_CHARS);
+      if (u.category) f.category = u.category;
+      if (u.source) f.source = u.source;
+      f.updatedAt = now;
+      changed = true;
+    }
+    for (const a of plan.adds) {
+      try {
+        this.upsertFact({
+          category: a.category,
+          text: a.text,
+          scope: target.scope,
+          projectRoot: target.scope === 'project' ? target.projectRoot : null,
+          source: a.source,
+        });
+        changed = true;
+      } catch {
+        /* empty text after cleanup: ignore the line */
+      }
+    }
+    if (changed) await this.persist();
+    return changed;
+  }
+
+  /** Counts a use of Vault notes (never `_cuckCoDe/`) for the project; written by the next debounced Vault sync, not immediately. */
+  recordVaultNoteUse(projectRoot: string | null, paths: readonly string[]): void {
+    if (!projectRoot) return;
+    const proj = this.data.projects.find((x) => sameProject(x.root, projectRoot));
+    if (!proj) return;
+    const rels = [...new Set(paths.map((r) => r.replace(/\\/g, '/')).filter((r) => r.length > 0 && r.length <= 1024 && !r.startsWith('_cuckCoDe/') && /\.(md|canvas)$/i.test(r)))];
+    if (rels.length === 0) return;
+    const counts: Record<string, number> = { ...(proj.vaultNotes ?? {}) };
+    for (const r of rels) counts[r] = (counts[r] ?? 0) + 1;
+    proj.vaultNotes = Object.fromEntries(
+      Object.entries(counts)
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+        .slice(0, MAX_VAULT_NOTES),
+    );
+    this.vaultNotesDirty = true;
+    this.opts.onVaultNotesUsed?.();
+  }
+
+  /** Persists pending bookkeeping (Vault note usage counts) without notifying listeners. */
+  async flushDirty(): Promise<void> {
+    if (this.vaultNotesDirty) await this.persist(true);
+  }
+
+  /** File base name of the project hub note (`_cuckCoDe/Projects/<name>.md`), with the collision suffix when needed. */
+  projectHubName(projectRoot: string | null): string | null {
+    if (!projectRoot) return null;
+    const known = this.data.projects.map((p) => ({ root: p.root, name: p.name }));
+    if (!known.some((p) => sameProject(p.root, projectRoot))) known.push({ root: projectRoot, name: path.basename(projectRoot) || projectRoot });
+    const names = assignHubNames(known);
+    const match = known.find((p) => sameProject(p.root, projectRoot));
+    return match ? (names.get(match.root) ?? null) : null;
   }
 
   // ------------------------------------------------------------ internals
@@ -831,14 +1031,14 @@ export class MemoryService {
     }
   }
 
-  private persist(): Promise<void> {
+  /** `silent` persists without notifying listeners (bookkeeping that must not retrigger the Vault sync). */
+  private persist(silent = false): Promise<void> {
+    this.vaultNotesDirty = false;
     this.data.updatedAt = Date.now();
     const snapshot = JSON.stringify(this.data, null, 2);
-    const md = this.renderVaultMarkdown();
     const run = this.writeQueue.then(async () => {
       await this.writeAtomic(this.opts.filePath, snapshot);
-      await this.writeVaultMirror(md);
-      this.opts.onChanged?.();
+      if (!silent) this.opts.onChanged?.();
     });
     this.writeQueue = run.catch(() => undefined);
     return run;
@@ -854,68 +1054,6 @@ export class MemoryService {
       await fsp.rm(tmp, { force: true }).catch(() => undefined);
       throw err;
     }
-  }
-
-  private async writeVaultMirror(markdown: string): Promise<void> {
-    const vault = this.opts.getVault?.();
-    if (!vault?.root || !vault.writable) {
-      this.lastMirrorPath = null;
-      return;
-    }
-    try {
-      const abs = resolveInVault(vault.root, VAULT_MIRROR_REL);
-      assertVaultWritable(vault.root, abs);
-      await this.writeAtomic(abs, markdown);
-      this.lastMirrorPath = VAULT_MIRROR_REL;
-    } catch {
-      this.lastMirrorPath = null;
-    }
-  }
-
-  private renderVaultMarkdown(): string {
-    const iso = new Date(this.data.updatedAt).toISOString();
-    const lines: string[] = [
-      '---',
-      'type: memory',
-      'title: "Memoria Persistente cuckCoDe"',
-      `updated_at: ${iso}`,
-      `projects: ${this.data.projects.length}`,
-      `chats: ${this.data.chats.length}`,
-      `facts: ${this.data.facts.length}`,
-      '---',
-      '',
-      '# Memoria Persistente cuckCoDe',
-      '',
-      `> Mirror automatico generato da \`memory.json\` (${iso}). Contiene progetti, indice chat, preferenze e decisioni memorizzate.`,
-      '',
-      '## Preferenze e Decisioni Globali',
-      '',
-    ];
-    const globals = this.data.facts.filter((f) => f.scope === 'global');
-    if (globals.length === 0) lines.push('- *(nessuna voce globale salvata)*');
-    for (const f of globals) {
-      lines.push(`- **[${f.category}]** ${f.text} _(${new Date(f.updatedAt).toISOString().slice(0, 10)})_`);
-    }
-
-    lines.push('', '## Progetti', '');
-    if (this.data.projects.length === 0) lines.push('- *(nessun progetto indicizzato)*');
-    for (const p of this.data.projects) {
-      const stack = p.stack.length ? ` · stack: \`${p.stack.join(', ')}\`` : '';
-      lines.push(`### ${p.name}`, `- Percorso: \`${p.root}\` · ${p.chatCount} chat${stack}`);
-      if (p.summary) lines.push(`- ${p.summary}`);
-      const pFacts = this.data.facts.filter((f) => f.scope === 'project' && f.projectRoot && sameProject(f.projectRoot, p.root));
-      for (const f of pFacts) lines.push(`- **[${f.category}]** ${f.text}`);
-      const pChats = this.data.chats.filter((c) => sameProject(c.projectRoot, p.root)).slice(0, 12);
-      if (pChats.length) {
-        lines.push('- **Chat recenti:**');
-        for (const c of pChats) {
-          const fails = c.failedAttempts?.length ? ` · _errori: ${squash(c.failedAttempts[0], 90)}_` : '';
-          lines.push(`  - \`${new Date(c.updatedAt).toISOString().slice(0, 10)}\` **${c.title}** (\`${c.chatId}\`) — ${c.summary}${fails}`);
-        }
-      }
-      lines.push('');
-    }
-    return lines.join('\n');
   }
 
   flush(): Promise<void> {

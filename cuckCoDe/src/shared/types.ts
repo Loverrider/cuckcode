@@ -326,6 +326,8 @@ export interface SystemMessage {
   ts: number;
   text: string;
   level: 'info' | 'warn' | 'error';
+  /** Vault-relative path of a note this message is about (plan / goal note): the UI offers "Apri in Obsidian". */
+  notePath?: string;
 }
 
 export type UiMessage = UserMessage | AssistantMessage | ToolMessage | SystemMessage;
@@ -391,6 +393,10 @@ export interface AgentState {
   lastPlan: string | null;
   /** true when a plan is ready and /approve is available. */
   planReady: boolean;
+  /** Vault-relative path of the note the plan was saved to (`_cuckCoDe/Plans/...`); missing/null = no note. */
+  planNotePath?: string | null;
+  /** sha256 of the plan note content last written by the app: /approve compares it to detect edits made in Obsidian. */
+  planNoteHash?: string | null;
   sessionName: string | null;
   tokPerSec: number | null;
   /** One-shot command running now (goal/plan/ask/review/debug/grill); null = default coding. */
@@ -476,6 +482,8 @@ export interface VaultNoteContent {
   title: string;
   content: string;
   truncated: boolean;
+  /** Frontmatter says the note was proposed by the model and is NOT verified (type: proposal / fonte: modello). */
+  unverified?: boolean;
 }
 
 export interface DroppedNoteInfo {
@@ -537,6 +545,8 @@ export interface VoiceTranscribeResult {
 
 // ---------------------------------------------------------------- persistent memory (JSON + Vault mirror)
 export type MemoryScope = 'global' | 'project';
+/** Trust label of a memory fact: written/confirmed by the user, produced by a verified flow (fix verified / audited goal), or written by the model. */
+export type MemorySource = 'user' | 'verified' | 'model';
 export type MemoryCategory = 'preference' | 'decision' | 'architecture' | 'convention' | 'fact' | 'fix';
 
 export interface MemoryFact {
@@ -560,6 +570,10 @@ export interface MemoryFact {
   lastUsedAt?: number;
   /** High-priority memory kept at the top of project/global recall. */
   pinned?: boolean;
+  /** Trust label: who vouches for this fact (user > verified > model). Absent only on legacy files before migration. */
+  source?: MemorySource;
+  /** Set when the fact is known to be stale: it is never injected into prompts. */
+  superseded?: { reason: 'missing-files' | 'user'; at: number };
 }
 
 export interface MemoryProjectEntry {
@@ -570,6 +584,8 @@ export interface MemoryProjectEntry {
   keyFiles: string[];
   chatCount: number;
   lastActiveAt: number;
+  /** Vault notes (vault-relative paths, never under _cuckCoDe/) used in this project -> use count (top 40 kept). */
+  vaultNotes?: Record<string, number>;
 }
 
 export interface MemoryChatEntry {

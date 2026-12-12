@@ -1385,3 +1385,8 @@
   color: var(--text-primary);
   line-height: 1;
 }
+.sys-note-action {
+  display: flex;
+  justify-content: center;
+  margin-top: var(--sp-1);
+}

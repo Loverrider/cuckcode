@@ -9,6 +9,7 @@ import { cx } from '../../lib/cx';
 import { Button } from '../ui/Button';
 import { Ic } from '../ui/Ic';
 import { IconButton } from '../ui/IconButton';
+import { OpenInObsidian } from '../ui/OpenInObsidian';
 import { Switch } from '../ui/Switch';
 
 const nf = new Intl.NumberFormat('it-IT', { useGrouping: 'always' });
@@ -174,6 +175,7 @@ function VaultPill({ inj }: { inj: VaultInjection }) {
         </span>
       </button>
       <span className="pill-actions">
+        <OpenInObsidian path={inj.path} variant="icon" className="mini" />
         <IconButton
           icon={inj.pinned ? PinOff : Pin}
           label={inj.pinned ? `Rimuovi il pin da “${inj.title}”` : `Fissa “${inj.title}” (sempre iniettata)`}
@@ -261,6 +263,7 @@ function LessonCard({ lesson }: { lesson: LessonDraft }) {
         <p className="lesson-saved" title={lesson.savedPath}>
           <Ic icon={Check} size={14} className="tone-green" />
           <span className="mono truncate">{lesson.savedPath}</span>
+          <OpenInObsidian path={lesson.savedPath} variant="icon" className="mini" />
         </p>
       ) : (
         <div className="lesson-actions">

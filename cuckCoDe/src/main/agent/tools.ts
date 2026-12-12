@@ -518,6 +518,7 @@ export interface MemoryToolHost {
     sourceChatId?: string | null;
     files?: readonly string[];
     pinned?: boolean;
+    source?: 'user' | 'verified' | 'model';
   }): Promise<{ id: string; category: string; scope: string; text: string }>;
 }
 
@@ -1179,6 +1180,7 @@ async function memoryTool(
     sourceChatId: ctx.chatId ?? null,
     files,
     pinned,
+    source: 'model', // written by the model: stored, but labelled "da verificare" whenever it is recalled
   });
   return done(`Ricordo salvato in memoria (${saved.scope} · ${saved.category}): «${saved.text}».`);
 }

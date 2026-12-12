@@ -93,6 +93,24 @@ function textOf(m) {
   return '';
 }
 
+// Context blocks the runner appends to the latest user message (agent-runner buildRequestMessages).
+const APPENDED_BLOCKS = [
+  '\n\n<vault_context',
+  '\n\n<memory_recall>',
+  '\n\n<session_working_memory>',
+  '\n\n<resume_context>',
+  '\n\nChecklist a inizio turno',
+];
+
+function ownUserText(text) {
+  let cut = text.length;
+  for (const marker of APPENDED_BLOCKS) {
+    const i = text.indexOf(marker);
+    if (i !== -1 && i < cut) cut = i;
+  }
+  return text.slice(0, cut);
+}
+
 function estimatePromptTokens(messages) {
   let chars = 0;
   for (const m of messages) chars += textOf(m).length + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
@@ -140,7 +158,10 @@ function plan(body) {
       break;
     }
   }
-  const user = textOf(messages[lastUserIdx]);
+  // Markers are matched only on what the user typed: from turn 2 on the runner appends context blocks
+  // (vault notes, memory recall, ...) to the latest user message, and a note quoting e.g. `[[goal-note]]`
+  // must not steer the mock into another scenario.
+  const user = ownUserText(textOf(messages[lastUserIdx]));
   const toolMsgs = messages.slice(lastUserIdx + 1).filter((m) => m.role === 'tool');
   const steps = toolMsgs.length;
   const lastTool = toolMsgs[toolMsgs.length - 1];

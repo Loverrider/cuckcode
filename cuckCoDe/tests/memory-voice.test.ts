@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ChatFile } from '../src/main/services/chat-store';
 import { ChatStore } from '../src/main/services/chat-store';
 import { MemoryService } from '../src/main/services/memory-service';
+import { MemoryVaultSync } from '../src/main/services/memory-vault-sync';
 import { cleanWhisperOutput, VoiceService } from '../src/main/services/voice-service';
 
 const temps: string[] = [];
@@ -37,7 +38,7 @@ afterEach(() => {
 });
 
 describe('MemoryService (JSON source of truth + Obsidian Vault mirror)', () => {
-  it('stores facts (with deduplication), indexes projects and chats from ChatStore, searches across all projects and mirrors to _cuckCoDe/Memory.md', async () => {
+  it('stores facts (with deduplication), indexes projects and chats from ChatStore, searches across all projects and writes the linked _cuckCoDe notes', async () => {
     const dir = tmpDir('cuck-mem-');
     const vaultRoot = tmpDir('cuck-vault-');
     const projA = tmpDir('cuck-proja-');
@@ -82,13 +83,14 @@ describe('MemoryService (JSON source of truth + Obsidian Vault mirror)', () => {
     const mem = new MemoryService({
       filePath: path.join(dir, 'memory.json'),
       chatsDir,
-      getVault: () => ({ root: vaultRoot, writable: true }),
       getKnownProjects: () => [projA, projB],
     });
+    const sync = new MemoryVaultSync(mem, () => ({ root: vaultRoot, writable: true, index: null }));
     const snap = await mem.syncFromDisk();
     expect(snap.projects).toHaveLength(2);
     expect(snap.chats).toHaveLength(2);
-    expect(snap.vaultMirrorPath).toBe('_cuckCoDe/Memory.md');
+    await sync.flush();
+    expect(mem.getSnapshot().vaultMirrorPath).toBe('_cuckCoDe/00 - cuckCoDe.md');
 
     const f1 = await mem.addFact({ category: 'preference', text: 'Rispondi sempre in italiano conciso', scope: 'global' });
     const f1Dup = await mem.addFact({ category: 'preference', text: 'rispondi sempre in italiano conciso', scope: 'global' });
@@ -110,11 +112,16 @@ describe('MemoryService (JSON source of truth + Obsidian Vault mirror)', () => {
     expect(block).toContain('Usa refresh token con rotazione');
     expect(block).toContain('Fix autenticazione JWT');
 
-    // Vault mirror markdown is written inside _cuckCoDe/Memory.md and JSON reloads cleanly
-    const mirror = fs.readFileSync(path.join(vaultRoot, '_cuckCoDe', 'Memory.md'), 'utf8');
-    expect(mirror).toContain('Memoria Persistente cuckCoDe');
-    expect(mirror).toContain('Fix autenticazione JWT');
-    expect(mirror).toContain('Script backup PowerShell');
+    // The linked notes are written under _cuckCoDe/ (no Memory.md any more) and JSON reloads cleanly
+    await sync.flush();
+    const read = (rel: string) => fs.readFileSync(path.join(vaultRoot, ...rel.split('/')), 'utf8');
+    expect(fs.existsSync(path.join(vaultRoot, '_cuckCoDe', 'Memory.md'))).toBe(false);
+    expect(read('_cuckCoDe/Preferenze.md')).toContain('Rispondi sempre in italiano conciso');
+    const hubA = read(`_cuckCoDe/Projects/${path.basename(projA)}.md`);
+    expect(hubA).toContain('Usa refresh token con rotazione');
+    expect(hubA).toContain('Fix autenticazione JWT');
+    expect(read(`_cuckCoDe/Projects/${path.basename(projB)}.md`)).toContain('Script backup PowerShell');
+    expect(read('_cuckCoDe/00 - cuckCoDe.md')).toContain(`[[_cuckCoDe/Projects/${path.basename(projA)}|${path.basename(projA)}]]`);
 
     const reloaded = new MemoryService({ filePath: path.join(dir, 'memory.json') });
     expect(reloaded.getSnapshot().facts).toHaveLength(2);

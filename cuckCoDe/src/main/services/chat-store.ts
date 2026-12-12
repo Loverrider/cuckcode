@@ -26,6 +26,9 @@ export interface ChatFile {
   todos: TodoItem[];
   lastPlan: string | null;
   planReady: boolean;
+  /** Plan note in the vault + hash of what the app wrote (back-compatible: missing = no note). */
+  planNotePath?: string | null;
+  planNoteHash?: string | null;
   goal: GoalState | null;
   compactions: number;
 }

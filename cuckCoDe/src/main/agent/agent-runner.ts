@@ -30,6 +30,21 @@ import { detectStackTerms, stackFromFiles } from '../vault/areas';
 import { FailureTracker, normalizeErrorLine, type FixedEvent } from '../vault/error-memory';
 import type { GoalNoteSpec, VaultService } from '../vault/vault-service';
 import { buildDecisionDraft, buildFixDraft, buildFixSummaryRequest, fallbackFixSummary, parseFixSummary } from '../vault/writeback';
+import { contentHash } from '../vault/memory-notes';
+import {
+  buildGoalNote,
+  buildPlanNote,
+  extractPlanSection,
+  goalNoteBase,
+  planLinksIn,
+  planNoteBase,
+  planTitleFrom,
+  renderPlanOutcome,
+  setPlanOutcome,
+  setPlanState,
+  type PlanState,
+} from '../vault/work-notes';
+import { findMissingPlanPaths } from './plan-paths';
 import type { ChatMessage, WireToolCall } from './chat-types';
 import {
   buildGoalCompactionSummary,
@@ -538,6 +553,8 @@ interface TurnOptions {
   audit?: boolean;
   /** Text used for vault ranking / [[wikilinks]] instead of the literal prompt (goal cycles). */
   vaultPrompt?: string;
+  /** /approve: the approved plan note stays the one a following /goal links to. */
+  keepApprovedPlan?: boolean;
 }
 
 interface TurnOutcome {
@@ -619,6 +636,10 @@ export class AgentRunner {
   private recentCommands: AuditCommandRecord[] = [];
   private commandLog: string[] = [];
   private goalNote: GoalNoteSpec | null = null;
+  /** Plan note of the plan approved last in this chat, until the next prompt: a /goal started right after links to it. */
+  private approvedPlanNote: string | null = null;
+  /** How the last turn of runUser ended (null = it threw): read by /approve to mark the plan note eseguito / interrotto. */
+  private lastTurnEnd: { aborted: boolean; failed: boolean } | null = null;
   private doneTodoTitles = new Set<string>();
   // ---- Night shift (/goal non presidiato)
   private goalCheckpoint: GoalCheckpointState | null = null;
@@ -646,6 +667,8 @@ export class AgentRunner {
       context: { used: 0, max: opts.getNCtx() ?? DEFAULT_NCTX, pct: 0, compactions: 0 },
       lastPlan: null,
       planReady: false,
+      planNotePath: null,
+      planNoteHash: null,
       sessionName: null,
       tokPerSec: null,
       activeCommand: null,
@@ -774,10 +797,123 @@ export class AgentRunner {
   async approvePlan(): Promise<void> {
     if (this.state.running) return this.notice('warn', BUSY_TEXT);
     if (!this.state.lastPlan) return this.notice('warn', 'Nessun piano da approvare: usa prima /plan <task>.');
+    // The version saved in the vault wins when the user edited it in Obsidian (anything else keeps the in-memory plan).
+    const noteRel = await this.adoptPlanFromVault();
+    let prompt = APPROVE_PROMPT;
+    const root = this.opts.getRoot();
+    const missing = root ? findMissingPlanPaths(this.state.lastPlan, root) : [];
+    if (missing.length > 0) {
+      const warning = `Attenzione — il piano cita file che NON esistono nel progetto: ${missing.join(', ')}. Prima di modificarli verifica il percorso reale (list_files / search); se vanno creati, creali esplicitamente.`;
+      this.addSystem('warn', warning);
+      prompt = `${APPROVE_PROMPT}\n\n${warning}`;
+    }
     this.state.mode = 'code';
     this.state.planReady = false;
     this.emitState();
-    await this.runUser(APPROVE_PROMPT, { showUser: true, displayText: '/approve' });
+    this.approvedPlanNote = noteRel;
+    const touchedBefore = new Map(this.touched);
+    const commandsBefore = this.commandLog.length;
+    this.lastTurnEnd = null;
+    await this.runUser(prompt, { showUser: true, displayText: '/approve', keepApprovedPlan: true });
+    if (noteRel) {
+      const end = this.lastTurnEnd as { aborted: boolean; failed: boolean } | null;
+      const ok = end !== null && !end.aborted && !end.failed;
+      await this.closePlanNote(noteRel, ok ? 'eseguito' : 'interrotto', touchedBefore, commandsBefore);
+    }
+  }
+
+  // ------------------------------------------------------------ plan notes (Obsidian)
+  /** Title/path pairs of the vault notes injected or opened with vault_read during the plan turn. */
+  private planVaultNotes(): Array<{ path: string; title: string }> {
+    const vault = this.opts.vault;
+    if (!vault?.isActive()) return [];
+    const out = new Map<string, string>();
+    for (const i of vault.getTurnContext()?.injections ?? []) if (/\.(md|canvas)$/i.test(i.path)) out.set(i.path, i.title);
+    for (const n of vault.readLogNotes()) if (!out.has(n.path)) out.set(n.path, n.title);
+    return [...out].map(([p, title]) => ({ path: p, title }));
+  }
+
+  /** Saves the plan as `_cuckCoDe/Plans/<date>-<slug>.md` when the vault is writable. Best effort: the in-memory plan stays authoritative. */
+  private async savePlanNote(plan: string, request: string): Promise<void> {
+    this.state.planNotePath = null;
+    this.state.planNoteHash = null;
+    const vault = this.opts.vault;
+    if (!vault?.isWritable()) return;
+    try {
+      const now = new Date();
+      const title = planTitleFrom(request);
+      const content = buildPlanNote({
+        plan,
+        title,
+        project: this.projectName(),
+        hub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
+        chatId: this.chat.id,
+        now,
+        notes: this.planVaultNotes(),
+      });
+      const rel = await vault.createWorkNote('Plans', planNoteBase(now, title), content);
+      this.state.planNotePath = rel;
+      this.state.planNoteHash = contentHash(content);
+      this.addSystem('info', `Piano salvato nel vault: ${rel}. Puoi modificarlo in Obsidian prima di /approve.`, rel);
+    } catch (err) {
+      this.addSystem('warn', `Piano non salvato nel vault: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * /approve: when the plan note exists, runs the version saved there (edited in Obsidian) and marks it `stato: approvato`.
+   * Returns the note path when it is the live note of this plan, else null.
+   */
+  private async adoptPlanFromVault(): Promise<string | null> {
+    const vault = this.opts.vault;
+    const rel = this.state.planNotePath;
+    if (!rel || !vault?.isWritable()) return null;
+    try {
+      const disk = await vault.readManagedNote(rel);
+      if (disk === null) return null;
+      if (contentHash(disk) !== this.state.planNoteHash) {
+        const edited = extractPlanSection(disk);
+        if (edited) {
+          const changed = edited !== this.state.lastPlan?.replace(/\r\n/g, '\n').trim();
+          this.state.lastPlan = edited;
+          if (changed) this.addSystem('info', 'Piano modificato in Obsidian: eseguo la versione salvata nel vault.', rel);
+        } else {
+          this.addSystem('warn', `La sezione «## Piano» della nota ${rel} è vuota o mancante: eseguo il piano in memoria.`, rel);
+        }
+      }
+      const next = setPlanState(disk, 'approvato');
+      await vault.updateManagedNote(rel, next);
+      this.state.planNoteHash = contentHash(next);
+      return rel;
+    } catch (err) {
+      this.addSystem('warn', `Nota del piano non aggiornata: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  /** End of an approved run: `stato: eseguito | interrotto` and the `## Esito` section (the `## Piano` body is never touched). */
+  private async closePlanNote(rel: string, state: PlanState, touchedBefore: ReadonlyMap<string, { added: number; deleted: number }>, commandsBefore: number): Promise<void> {
+    const vault = this.opts.vault;
+    if (!vault?.isWritable()) return;
+    try {
+      const disk = await vault.readManagedNote(rel);
+      if (disk === null) return;
+      const root = this.opts.getRoot();
+      const files = this.goalTouched(touchedBefore).map((f) => (root && path.isAbsolute(f.file) ? path.relative(root, f.file).split(path.sep).join('/') : f.file.replace(/\\/g, '/')));
+      const date = new Date();
+      const pad = (n: number): string => String(n).padStart(2, '0');
+      const outcome = renderPlanOutcome({
+        state,
+        date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`,
+        files,
+        commands: [...new Set(this.commandLog.slice(commandsBefore))],
+      });
+      const next = setPlanOutcome(setPlanState(disk, state), outcome);
+      await vault.updateManagedNote(rel, next);
+      if (this.state.planNotePath === rel) this.state.planNoteHash = contentHash(next);
+    } catch (err) {
+      this.addSystem('warn', `Esito del piano non scritto nel vault: ${(err as Error).message}`);
+    }
   }
 
   /** /goal started from a dropped note (§6.10): note body = goal, "- [ ]" items = initial todos, linked notes = spec. */
@@ -838,6 +974,9 @@ export class AgentRunner {
     this.state.goal = null;
     this.state.lastPlan = null;
     this.state.planReady = false;
+    this.state.planNotePath = null;
+    this.state.planNoteHash = null;
+    this.approvedPlanNote = null;
     this.state.tokPerSec = null;
     this.state.mode = 'code';
     this.state.activeCommand = null;
@@ -899,6 +1038,9 @@ export class AgentRunner {
     this.state.todos = file.todos ?? [];
     this.state.lastPlan = file.lastPlan ?? null;
     this.state.planReady = file.planReady === true && !!file.lastPlan;
+    this.state.planNotePath = file.lastPlan ? (file.planNotePath ?? null) : null;
+    this.state.planNoteHash = file.lastPlan ? (file.planNoteHash ?? null) : null;
+    this.approvedPlanNote = null;
     this.state.goal = file.goal ? { ...file.goal, phase: file.goal.phase === 'working' || file.goal.phase === 'audit' ? 'stopped' : file.goal.phase } : null;
     this.state.context.compactions = file.compactions ?? 0;
     this.workingMemory.hydrateFromUi(this.ui);
@@ -959,6 +1101,8 @@ export class AgentRunner {
       todos: [],
       lastPlan: null,
       planReady: false,
+      planNotePath: null,
+      planNoteHash: null,
       goal: null,
       sessionApproved: false,
       sessionName: null,
@@ -1020,6 +1164,8 @@ export class AgentRunner {
       todos: this.state.todos,
       lastPlan: this.state.lastPlan,
       planReady: this.state.planReady,
+      planNotePath: this.state.planNotePath ?? null,
+      planNoteHash: this.state.planNoteHash ?? null,
       goal: this.state.goal,
       compactions: this.state.context.compactions,
     };
@@ -1058,6 +1204,9 @@ export class AgentRunner {
     this.state.todos = data.todos ?? [];
     this.state.lastPlan = data.lastPlan ?? null;
     this.state.planReady = false;
+    this.state.planNotePath = data.lastPlan ? (data.planNotePath ?? null) : null;
+    this.state.planNoteHash = data.lastPlan ? (data.planNoteHash ?? null) : null;
+    this.approvedPlanNote = null;
     // Mode, thinking and auto-approval are not restored: coding with deep thinking is always the starting point.
     this.state.mode = 'code';
     this.state.activeCommand = null;
@@ -1111,6 +1260,7 @@ export class AgentRunner {
           projectRoot: root,
           sourceChatId: this.chat.id,
           pinned: true,
+          source: 'user',
         });
         this.workingMemory.recordLearnedFact(saved.category, saved.text);
         if (this.messages.length === 0) this.baseSystemPrompt = null; // keep KV cache intact mid-chat; working memory carries it immediately
@@ -1264,11 +1414,15 @@ export class AgentRunner {
         const mode = this.state.mode;
         if (mode === 'plan') {
           this.state.planReady = false;
+          this.opts.vault?.resetReadLog();
         }
+        if (!o.keepApprovedPlan) this.approvedPlanNote = null;
         const out = await this.turn(text, o);
+        this.lastTurnEnd = { aborted: out.aborted, failed: out.failed };
         if (mode === 'plan' && !out.aborted && !out.failed && out.text) {
           this.state.lastPlan = out.text;
           this.state.planReady = true;
+          await this.savePlanNote(out.text, text);
         }
       } finally {
         if (command) {
@@ -1285,6 +1439,9 @@ export class AgentRunner {
     return this.work(async (signal) => {
       const settings = this.opts.getSettings();
       this.goalDeadlineHit = false;
+      const lessonMark = this.opts.vault?.lessonLogSize() ?? 0;
+      const approvedPlanNote = this.approvedPlanNote; // a goal started right after an approved plan links to its note
+      this.approvedPlanNote = null;
       this.state.mode = 'goal';
       this.state.activeCommand = 'goal';
       this.state.planReady = false;
@@ -1564,6 +1721,7 @@ export class AgentRunner {
         this.goalNote = null;
         this.refreshContext();
         this.emitState();
+        if (finalPhase === 'done') this.createDecisionDraft(goalText); // before the report, so the goal note can link the Decision
         await this.finishGoalReport({
           goal,
           goalText,
@@ -1573,9 +1731,10 @@ export class AgentRunner {
           checkpoint,
           touchedAtStart,
           signal,
+          lessonMark,
+          planNote: approvedPlanNote,
         });
       }
-      if (finalPhase === 'done') this.createDecisionDraft(goalText);
     });
   }
 
@@ -1840,6 +1999,10 @@ export class AgentRunner {
     checkpoint: GoalCheckpointState;
     touchedAtStart: ReadonlyMap<string, { added: number; deleted: number }>;
     signal: AbortSignal;
+    /** Vault lesson log size at goal start: the Decisions/Fixes saved since then are linked from the goal note. */
+    lessonMark: number;
+    /** Vault path of the plan note this goal follows (approved plan), if any. */
+    planNote: string | null;
   }): Promise<void> {
     try {
       const root = this.opts.getRoot();
@@ -1874,10 +2037,45 @@ export class AgentRunner {
       await removeGoalProgressReport(root, o.goal.startedAt).catch(() => undefined);
       o.goal.reportPath = rel;
       this.emitState();
-      this.addSystem('info', `Report salvato in ${rel}`);
-      this.addSystem('info', markdown);
+      const notePath = await this.writeGoalNote({ ...o, root, markdown, reportRel: rel, now });
+      this.addSystem('info', `Report salvato in ${rel}${notePath ? ` e nel vault (${notePath})` : ''}`);
+      this.addSystem('info', markdown, notePath ?? undefined);
     } catch (err) {
       this.addSystem('warn', `Report finale non salvato: ${(err as Error).message}`);
+    }
+  }
+
+  /** Copy of the goal report in `<vault>/_cuckCoDe/Goals/` with links to the project, plan and lesson notes. Best effort: null on any failure. */
+  private async writeGoalNote(o: {
+    root: string;
+    markdown: string;
+    reportRel: string;
+    now: Date;
+    goalText: string;
+    phase: GoalPhase;
+    lessonMark: number;
+    planNote: string | null;
+  }): Promise<string | null> {
+    const vault = this.opts.vault;
+    if (!vault?.isWritable()) return null;
+    try {
+      const lessons = (await vault.lessonsSavedSince(o.lessonMark)).filter((p) => /^_cuckCoDe\/(?:Decisions|Fixes)\//.test(p));
+      const plans: string[] = [];
+      for (const rel of [...planLinksIn(o.goalText), ...(o.planNote ? [o.planNote] : [])]) {
+        if (!plans.includes(rel) && (await vault.readManagedNote(rel)) !== null) plans.push(rel); // only notes that exist
+      }
+      const content = buildGoalNote({
+        reportMarkdown: o.markdown,
+        phase: o.phase,
+        project: this.projectName(),
+        hub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
+        reportPath: path.join(o.root, ...o.reportRel.split('/')),
+        plans,
+        lessons,
+      });
+      return await vault.createWorkNote('Goals', goalNoteBase(o.now, o.goalText), content);
+    } catch {
+      return null; // best effort: the workspace report is the source of truth
     }
   }
 
@@ -1937,6 +2135,7 @@ export class AgentRunner {
           projectRoot: this.projectKey(),
           sourceChatId: this.chat.id,
           files,
+          source: 'verified', // only reached with finalPhase === 'done': auto-audit + Fresh-Eyes gate accepted the goal
         })
         .catch(() => undefined);
       this.workingMemory.recordLearnedFact('decision', text);
@@ -1951,6 +2150,7 @@ export class AgentRunner {
           files: [...this.touched.entries()].map(([file, s]) => ({ file, ...s })),
           verifications,
           project: this.projectName(),
+          projectHub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
           linkTitles: vault.currentLinkTitles(),
         }),
       );
@@ -2006,7 +2206,14 @@ export class AgentRunner {
       const root = this.opts.getRoot();
       const stack = [...new Set([...(root ? await detectStackTerms(root) : []), ...stackFromFiles(editedFiles)])];
       vault.addLesson(
-        buildFixDraft({ fixed, ...summary, project: this.projectName(), stack, linkTitles: vault.currentLinkTitles() }),
+        buildFixDraft({
+          fixed,
+          ...summary,
+          project: this.projectName(),
+          projectHub: this.opts.memory?.projectHubName(this.projectKey()) ?? undefined,
+          stack,
+          linkTitles: vault.currentLinkTitles(),
+        }),
       );
     } catch {
       /* write-back is best effort */
@@ -2041,6 +2248,8 @@ export class AgentRunner {
       ui: this.ui,
       todos: this.state.todos,
       lastPlan: this.state.lastPlan,
+      planNotePath: this.state.planNotePath ?? null,
+      planNoteHash: this.state.planNoteHash ?? null,
       compactions: this.state.context.compactions,
     };
   }
@@ -2074,6 +2283,7 @@ export class AgentRunner {
               scope: r.scope,
               projectRoot: this.projectKey(),
               sourceChatId: this.chat.id,
+              source: 'user', // explicit rule typed by the user
             });
             this.workingMemory.recordLearnedFact(saved.category, saved.text);
           } catch {
@@ -3274,8 +3484,8 @@ export class AgentRunner {
     this.scheduleSave();
   }
 
-  private addSystem(level: SystemMessage['level'], text: string): void {
-    this.addUi({ id: randomUUID(), kind: 'system', ts: Date.now(), text, level });
+  private addSystem(level: SystemMessage['level'], text: string, notePath?: string): void {
+    this.addUi({ id: randomUUID(), kind: 'system', ts: Date.now(), text, level, ...(notePath ? { notePath } : {}) });
   }
 
   private notice(level: 'info' | 'warn' | 'error', text: string): void {

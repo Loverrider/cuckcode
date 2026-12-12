@@ -189,6 +189,8 @@ export interface CuckApi {
     /** Read-only preview; path relative to the vault. */
     readNote(path: string, heading?: string): Promise<VaultNoteContent>;
     getTurnContext(): Promise<VaultTurnContext | null>;
+    /** Opens a note of the ACTIVE vault in Obsidian (obsidian://open). Vault-relative or absolute path; only existing .md/.canvas inside the vault. */
+    openInObsidian(path: string): Promise<void>;
     /** id = VaultInjection.id or a note path. Pinned notes are always injected (within budget). */
     setPinned(id: string, pinned: boolean): Promise<void>;
     /** Excluded notes are never injected for the rest of the session. */

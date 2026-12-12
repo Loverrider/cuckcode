@@ -14,6 +14,7 @@ import { ChatStore, sameProject } from './services/chat-store';
 import { GitService } from './services/git-service';
 import { GpuMonitor } from './services/gpu-monitor';
 import { MemoryService } from './services/memory-service';
+import { MemoryVaultSync } from './services/memory-vault-sync';
 import { ProjectsService, projectKeyOf } from './services/projects';
 import { ServerManager } from './services/server-manager';
 import { SleepGuard } from './services/sleep-guard';
@@ -94,6 +95,7 @@ async function boot(): Promise<void> {
   };
 
   let workspace: WorkspaceService;
+  let memorySync: MemoryVaultSync | undefined;
   const git = new GitService({
     getRoot: () => workspace.getRoot(),
     setRoot: (p) => workspace.setActiveRoot(p),
@@ -105,7 +107,12 @@ async function boot(): Promise<void> {
       return { root: workspace?.getRoot() ?? null, mainWorktree: info?.mainWorktree ?? null };
     },
     updateSettings: (patch) => void settings.update(patch),
-    emit: (e) => broadcast(PUSH.vaultEvent, e),
+    emit: (e) => {
+      broadcast(PUSH.vaultEvent, e);
+      if (e.type === 'info') memorySync?.notifyVault();
+    },
+    onNotesUsed: (paths) => memory.recordVaultNoteUse(projectKeyOf(workspace?.getInfo() ?? null) ?? workspace?.getRoot() ?? null, paths),
+    onWriteDirChanged: () => memorySync?.schedule(),
   });
   workspace = new WorkspaceService({
     git,
@@ -133,10 +140,14 @@ async function boot(): Promise<void> {
   const memory = new MemoryService({
     filePath: path.join(userData, 'memory.json'),
     chatsDir: path.join(userData, 'chats'),
-    getVault: () => ({ root: vault.getRoot(), writable: vault.isWritable() }),
     getKnownProjects: () => settings.get().projects,
-    onChanged: () => broadcast(PUSH.memoryChanged, null),
+    onChanged: () => {
+      broadcast(PUSH.memoryChanged, null);
+      memorySync?.schedule();
+    },
+    onVaultNotesUsed: () => memorySync?.schedule(),
   });
+  memorySync = new MemoryVaultSync(memory, () => ({ root: vault.getRoot(), writable: vault.isWritable(), index: vault.getIndex() }));
   let projects: ProjectsService | null = null;
   // Night shift: Windows must not suspend the PC while an unattended /goal runs (screen may still turn off).
   const sleepGuard = new SleepGuard(powerSaveBlocker);

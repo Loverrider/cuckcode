@@ -116,6 +116,10 @@ describe('MemoryService long-horizon features', () => {
     expect(summary.verifiedCommands).toContain('build-efi.cmd');
     expect(summary.completedTodos).toContain('Fix MapKey staleness');
 
+    // The files these facts refer to exist in the project (a fact whose files are all gone is treated as stale and never recalled).
+    fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+    for (const f of ['src/efi_main.c', 'src/crt_stubs.c', 'build.cmd']) fs.writeFileSync(path.join(proj, f), '/* stub */\n');
+
     const mem = new MemoryService({ filePath: path.join(dir, 'memory.json'), chatsDir, getKnownProjects: () => [proj] });
     await mem.syncFromDisk();
 
@@ -171,6 +175,7 @@ describe('MemoryService long-horizon features', () => {
         scope: 'project',
         projectRoot: proj,
         pinned: true,
+        source: 'user', // pinned preferences are the user's own: they rank above a verified fix in the base prompt
       });
     }
 
@@ -265,6 +270,9 @@ describe('AgentRunner end-to-end long-horizon learning across chats (no Vault re
     expect(snap.facts.some((f) => f.category === 'fix' && /LNK2019|_fltused/i.test(f.text))).toBe(true);
     expect(snap.facts.some((f) => /node check\.js/i.test(f.text))).toBe(true);
     expect(snap.chats.some((c) => c.chatId === chat1Id)).toBe(true);
+    // trust labels: the verified fix is 'verified', the rule the user typed is 'user'
+    expect(snap.facts.find((f) => f.category === 'fix' && /LNK2019|_fltused/i.test(f.text))?.source).toBe('verified');
+    expect(snap.facts.find((f) => f.category !== 'fix' && /node check\.js/i.test(f.text))?.source).toBe('user');
 
     // Chat 2: new chat in the same project
     phase = 'chat2';
