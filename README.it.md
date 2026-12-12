@@ -49,7 +49,7 @@ flowchart LR
 - Windows 10 o 11, x64
 - GPU NVIDIA consigliata. 12 GB di VRAM è il target testato (circa 11,6 GB usati con contesto 64K). Con 8 GB aspettati offload parziale su CPU e velocità inferiore; con 16 GB o più restano più layer su GPU. Questi due casi sono indicazioni, non benchmark. FirstSetup ripiega su Vulkan (AMD/Intel) o CPU.
 - 16 GB di RAM (testato)
-- Circa 30 GB liberi su disco (circa 28 GB di download); SSD/NVMe fortemente consigliato perché il file engram è letto dal disco on demand
+- Da 25 a 50 GB liberi su disco a seconda del modello (circa 26 GB per `qwen4-iq3`); SSD/NVMe fortemente consigliato perché il file engram è letto dal disco on demand
 - Node.js 22 solo se compili dai sorgenti
 
 Numeri di riferimento su RTX 3060 12 GB, 16 GB RAM, NVMe: 33-52 token/s in generazione con MTP speculative decoding, caricamento modello circa 14 s.
@@ -73,14 +73,19 @@ Opzioni utili per `setup.bat` e `FirstSetup-QWEN4.bat`: `-Model <nome>` (salta l
 
 **Quale modello?** Dopo aver letto scheda video e RAM, il setup stampa un elenco numerato e segna il consigliato. Premi Invio per accettarlo, scrivi un numero, oppure scrivi un modello qualsiasi di Hugging Face. Con `-Yes` usa il modello già installato, o il consigliato.
 
-| N. | Id | Modello | File | Per chi |
-|----|----|---------|------|---------|
-| 1 | `qwen4-iq2` | IQ2_S (GSQ-RCO) | 12,47 + 10,73 GiB | poca memoria (meno di 8 GB di VRAM e meno di 30 GB di RAM) |
-| 2 | `qwen4-iq3` | IQ3_XXS (GSQ-RCO) | 14,47 + 10,73 GiB | GPU da 8 GB o 32 GB di RAM |
-| 3 | `qwen4-ud-iq4xs` | UD-IQ4_XS (Unsloth Dynamic) | 19,11 + 10,73 GiB | GPU da 10-12 GB e 32 GB di RAM |
-| 4 | `qwen4-ud-q4km` | UD-Q4_K_M (Unsloth Dynamic) | 22,04 + 10,73 GiB | GPU da 16 GB o più e 32 GB di RAM |
+| N. | Id | Modello | File | Memoria necessaria (RAM + VRAM) | Consigliato con |
+|----|----|---------|------|---------------------------------|-----------------|
+| 1 | `qwen4-iq2` | IQ2_S (GSQ-RCO) | 12,47 + 10,73 GiB | circa 17 GB | GPU da 8 GB + 16 GB di RAM, oppure solo CPU |
+| 2 | `qwen4-iq3` | IQ3_XXS (GSQ-RCO) | 14,47 + 10,73 GiB | circa 19 GB | GPU da 12 GB + 16 GB di RAM, GPU da 8 GB + 32 GB di RAM |
+| 3 | `qwen4-ud-iq4xs` | UD-IQ4_XS (Unsloth Dynamic) | 19,11 + 10,73 GiB | circa 24 GB | GPU da 16 GB + 16 GB di RAM |
+| 4 | `qwen4-ud-q4km` | UD-Q4_K_M (Unsloth Dynamic) | 22,04 + 10,73 GiB | circa 27 GB | GPU da 12 GB + 32 GB di RAM |
+| 5 | `qwen4-ud-q4kxl` | UD-Q4_K_XL (Unsloth Dynamic) | 23,02 + 10,73 GiB | circa 28 GB | un Q4_K_M un po' più preciso (+1 GB) |
+| 6 | `qwen4-ud-q5kxl` | UD-Q5_K_XL (Unsloth Dynamic) | 25,93 + 14,31 GiB | circa 30 GB | GPU da 16 GB + 32 GB di RAM |
+| 7 | `qwen4-ud-q6kxl` | UD-Q6_K_XL (Unsloth Dynamic) | 28,36 + 20,27 GiB | circa 33 GB | GPU da 24 GB + 32 GB di RAM |
 
-`-Model` (o il testo che scrivi) accetta: un numero, un id del catalogo, `IQ2_S` / `IQ3_XXS` / `UD-IQ4_XS` / `UD-Q4_K_M`, `utente/repo`, `utente/repo:QUANT` (per esempio `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q3_K_XL`), un link `https://huggingface.co/utente/repo`, oppure il link di un file `.gguf`. Per un modello di Hugging Face il setup legge l'elenco dei file del repo e l'intestazione GGUF (pochi MiB) per capire architettura, contesto massimo e se ha MTP, poi scarica in `models\hf\<utente>__<repo>\<variante>\`. Se manca la seconda parte, per Qwen4-35B-A3B la aggiunge da solo; per qualsiasi altro modello si ferma con un messaggio chiaro. `-Quant IQ2_S` / `-Quant IQ3_XXS` restano come scorciatoie.
+**Come sceglie il consigliato.** Il setup somma RAM e VRAM, tolti circa 5 GB di RAM per Windows e cuckCoDe e 1 GB di VRAM per il desktop. A un modello Qwen4 serve in memoria il file principale più circa 4,5 GB per la cache e per una quota della seconda parte (la tabella PLE, letta dal disco quando serve); a qualsiasi altro modello servono tutti i suoi file. Il consigliato è il modello più grande che ci sta e che lascia al massimo 13 GB di pesi nella RAM di sistema: oltre, a ogni token legge troppi dati dalla RAM e la generazione rallenta molto. Accanto a ogni modello l'elenco dice se ci sta sul tuo PC. Se ne scegli uno che non ci sta, il setup ti avvisa e chiede conferma prima di scaricarlo (con `-Yes` avvisa e continua).
+
+`-Model` (o il testo che scrivi) accetta: un numero, un id del catalogo, `IQ2_S` / `IQ3_XXS` / `UD-IQ4_XS` / `UD-Q4_K_M` / `UD-Q4_K_XL` / `UD-Q5_K_XL` / `UD-Q6_K_XL`, `utente/repo`, `utente/repo:QUANT` (per esempio `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q3_K_XL`), un link `https://huggingface.co/utente/repo`, oppure il link di un file `.gguf`. Per un modello di Hugging Face il setup legge l'elenco dei file del repo e l'intestazione GGUF (pochi MiB) per capire architettura, contesto massimo e se ha MTP, poi scarica in `models\hf\<utente>__<repo>\<variante>\`. Se manca la seconda parte, per Qwen4-35B-A3B la aggiunge da solo; per qualsiasi altro modello si ferma con un messaggio chiaro. `-Quant IQ2_S` / `-Quant IQ3_XXS` restano come scorciatoie.
 
 **Cosa scrive il setup.** `models\installed-model.json` (il manifest: id, nome, alias, file con SHA256, shard, MTP, contesto, porta) viene scritto solo quando tutti i file sono completi e verificati. `start-server.ps1` lo legge, così usa i file e le opzioni giusti per il modello scelto. In un clone si usa lo `start-server.ps1` del repository così com'è, senza mai sovrascriverlo.
 
@@ -122,7 +127,7 @@ Usa `npm.cmd` se la ExecutionPolicy di PowerShell blocca `npm`. La CI esegue gli
 
 ## Sul modello (abliterated)
 
-Il catalogo del setup usa `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ3_XXS`, 14,47 GiB, oppure `IQ2_S`, 12,47 GiB, più il file `engram-IQ4_NL`, 10,73 GiB) e `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-IQ4_XS`, `UD-Q4_K_M`); quello consigliato dipende da GPU e RAM. "Abliterated" significa che i pesi sono stati modificati per rimuovere il comportamento di rifiuto integrato del modello. Non rifiuta richieste che il modello originale rifiuterebbe, quindi non ti avvisa nemmeno su quelle rischiose. Le approvazioni e il filtro comandi di cuckCoDe esistono anche per questo. Se preferisci un modello con la taratura di sicurezza originale, usa uno ufficiale da https://huggingface.co/Qwen e punta lo script di avvio a quello; velocità e uso di VRAM saranno diversi dai numeri sopra.
+Il catalogo del setup usa `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (`IQ3_XXS`, 14,47 GiB, oppure `IQ2_S`, 12,47 GiB, più il file `engram-IQ4_NL`, 10,73 GiB) e `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (da `UD-IQ4_XS` a `UD-Q6_K_XL`); quello consigliato dipende da GPU e RAM. "Abliterated" significa che i pesi sono stati modificati per rimuovere il comportamento di rifiuto integrato del modello. Non rifiuta richieste che il modello originale rifiuterebbe, quindi non ti avvisa nemmeno su quelle rischiose. Le approvazioni e il filtro comandi di cuckCoDe esistono anche per questo. Se preferisci un modello con la taratura di sicurezza originale, usa uno ufficiale da https://huggingface.co/Qwen e punta lo script di avvio a quello; velocità e uso di VRAM saranno diversi dai numeri sopra.
 
 ## Sicurezza
 

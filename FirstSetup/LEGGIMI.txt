@@ -12,18 +12,24 @@
 ## Quale modello vuoi installare?
 Il setup te lo chiede per nome, dopo aver guardato la tua scheda video e la RAM. Premi INVIO per il modello **[CONSIGLIATO]**.
 
-| N. | Id | Modello | File | Per chi |
-|----|----|---------|------|---------|
-| 1 | `qwen4-iq2` | Qwen4-35B-A3B abliterated IQ2_S (GSQ-RCO) | 12,47 + 10,73 GiB | poca memoria (meno di 8 GB di VRAM e meno di 30 GB di RAM) |
-| 2 | `qwen4-iq3` | Qwen4-35B-A3B abliterated IQ3_XXS (GSQ-RCO) | 14,47 + 10,73 GiB | GPU da 8 GB o PC con 32 GB di RAM |
-| 3 | `qwen4-ud-iq4xs` | Qwen4-35B-A3B abliterated UD-IQ4_XS (Unsloth Dynamic) | 19,11 + 10,73 GiB | GPU da 10-12 GB e 32 GB di RAM |
-| 4 | `qwen4-ud-q4km` | Qwen4-35B-A3B abliterated UD-Q4_K_M (Unsloth Dynamic) | 22,04 + 10,73 GiB | GPU da 16 GB o piu e 32 GB di RAM |
+| N. | Id | Modello | File | Memoria (RAM + VRAM) | Consigliato con |
+|----|----|---------|------|----------------------|-----------------|
+| 1 | `qwen4-iq2` | IQ2_S (GSQ-RCO) | 12,47 + 10,73 GiB | circa 17 GB | GPU da 8 GB + 16 GB di RAM, oppure solo CPU |
+| 2 | `qwen4-iq3` | IQ3_XXS (GSQ-RCO) | 14,47 + 10,73 GiB | circa 19 GB | GPU da 12 GB + 16 GB di RAM, GPU da 8 GB + 32 GB di RAM |
+| 3 | `qwen4-ud-iq4xs` | UD-IQ4_XS (Unsloth Dynamic) | 19,11 + 10,73 GiB | circa 24 GB | GPU da 16 GB + 16 GB di RAM |
+| 4 | `qwen4-ud-q4km` | UD-Q4_K_M (Unsloth Dynamic) | 22,04 + 10,73 GiB | circa 27 GB | GPU da 12 GB + 32 GB di RAM |
+| 5 | `qwen4-ud-q4kxl` | UD-Q4_K_XL (Unsloth Dynamic) | 23,02 + 10,73 GiB | circa 28 GB | un Q4_K_M un po' piu preciso (+1 GB) |
+| 6 | `qwen4-ud-q5kxl` | UD-Q5_K_XL (Unsloth Dynamic) | 25,93 + 14,31 GiB | circa 30 GB | GPU da 16 GB + 32 GB di RAM |
+| 7 | `qwen4-ud-q6kxl` | UD-Q6_K_XL (Unsloth Dynamic) | 28,36 + 20,27 GiB | circa 33 GB | GPU da 24 GB + 32 GB di RAM |
 
-Il consigliato dipende dall'hardware: VRAM >= 15000 MiB e RAM >= 30 GB -> `qwen4-ud-q4km`; VRAM >= 10000 MiB e RAM >= 30 GB -> `qwen4-ud-iq4xs`;
-VRAM >= 7500 MiB oppure RAM >= 30 GB -> `qwen4-iq3`; altrimenti `qwen4-iq2`.
+Come sceglie il consigliato: somma RAM e VRAM (tolti circa 5 GB di RAM per Windows e cuckCoDe e 1 GB di VRAM per il desktop)
+e prende il modello piu grande che ci sta e che lascia al massimo 13 GB di pesi nella RAM di sistema (oltre, rallenta molto).
+Per Qwen4 conta il file principale piu circa 4,5 GB: la seconda parte (tabella PLE) viene letta dal disco quando serve.
+Accanto a ogni modello l'elenco scrive "ci sta", "ci sta, ma ... piu lento" oppure "troppo grande".
+Se scegli un modello troppo grande il setup ti avvisa e chiede: S = installalo comunque, INVIO = torna all'elenco (con -Yes avvisa e continua).
 
 Al posto del numero puoi scrivere un testo. Il setup capisce:
-- un id del catalogo (`qwen4-iq3`) o una quantizzazione nota: `IQ2_S`, `IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_M` (maiuscole o minuscole);
+- un id del catalogo (`qwen4-iq3`) o una quantizzazione nota: `IQ2_S`, `IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL` (maiuscole o minuscole);
 - un modello di Hugging Face: `utente/repo` oppure `utente/repo:QUANT` (per esempio `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF:UD-Q3_K_XL`);
 - il link di un repo (`https://huggingface.co/utente/repo`) o di un file `.gguf` (`.../resolve/main/cartella/file.gguf`).
 

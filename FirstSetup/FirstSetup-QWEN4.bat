@@ -64,7 +64,8 @@ param(
 #   impostazioni di cuckCoDe e porta del server. Con -Yes usa il modello consigliato per questo PC
 #   (o quello gia installato). Con -Model <testo> la domanda viene saltata.
 #   Testo accettato da -Model: numero dell'elenco, id del catalogo (qwen4-iq2, qwen4-iq3,
-#   qwen4-ud-iq4xs, qwen4-ud-q4km), IQ2_S, IQ3_XXS, UD-IQ4_XS, UD-Q4_K_M, utente/repo,
+#   qwen4-ud-iq4xs, qwen4-ud-q4km, qwen4-ud-q4kxl, qwen4-ud-q5kxl, qwen4-ud-q6kxl), IQ2_S, IQ3_XXS,
+#   UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, utente/repo,
 #   utente/repo:QUANT oppure il link di un repo o di un file .gguf su huggingface.co.
 #   -Quant IQ2_S|IQ3_XXS resta come scorciatoia (equivale a -Model qwen4-iq2 / qwen4-iq3).
 #
@@ -77,6 +78,9 @@ param(
 #   models\.verified.json: se il file non cambia non viene ricalcolato.
 #
 # HARDWARE (MoE 35B con ~3B parametri attivi)
+#   Modello consigliato: il piu grande del catalogo che sta in RAM + VRAM e resta veloce
+#   (vedi "QUANTA MEMORIA SERVE A UN MODELLO"). Esempi: 12 GB VRAM + 16 GB RAM -> qwen4-iq3;
+#   12 GB + 32 GB -> qwen4-ud-q4km; 16 GB + 32 GB -> qwen4-ud-q5kxl; 24 GB + 32 GB -> qwen4-ud-q6kxl.
 #   Contesto e offload MoE si adattano alla VRAM rilevata (vedi "Calcolo automatico contesto"):
 #     - 8 GB VRAM  : contesto 32768; i layer MoE che non entrano restano in RAM/CPU (--fit on). Funziona, piu lento.
 #     - 12 GB VRAM : (CUDA) contesto 65536; la maggior parte dei layer MoE sta in VRAM.
@@ -92,7 +96,7 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 # ============================================================================
 # CONFIGURAZIONE UFFICIALE (verificata: llama.cpp b13030 + Qwen4-35B-A3B)
 # ============================================================================
-$SETUP_VERSION     = "1.2.0"
+$SETUP_VERSION     = "1.3.0"
 $LLAMA_BUILD       = "b13030"
 $LLAMA_BUILD_NUM   = [int]($LLAMA_BUILD -replace '\D', '')
 $LLAMA_BASE_URL    = "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD"
@@ -271,17 +275,17 @@ $ENGRAM = @{
 $CATALOG = @(
   @{
     Id = 'qwen4-iq2'; Name = 'Qwen4-35B-A3B abliterated IQ2_S (GSQ-RCO)'; Repo = $GSQ_REPO; Aliases = @('IQ2_S'); LegacyQuant = 'IQ2_S'; UseEngram = $true
-    Hint = 'PC con poca memoria (meno di 8 GB di VRAM e meno di 30 GB di RAM): il piu leggero'
+    Hint = 'il piu leggero: GPU da 8 GB con 16 GB di RAM, oppure solo CPU'
     Files = @( (New-CatalogFile $GSQ_REPO 'Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf' 'models\GSQ-RCO-IQ2_S\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf' 13386391840 'e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38') )
   },
   @{
     Id = 'qwen4-iq3'; Name = 'Qwen4-35B-A3B abliterated IQ3_XXS (GSQ-RCO)'; Repo = $GSQ_REPO; Aliases = @('IQ3_XXS'); LegacyQuant = 'IQ3_XXS'; UseEngram = $true
-    Hint = 'GPU da 8 GB o PC con 32 GB di RAM: buon compromesso, qualita'' vicina a BF16'
+    Hint = 'ottimo per il codice: GPU da 12 GB con 16 GB di RAM, o GPU da 8 GB con 32 GB'
     Files = @( (New-CatalogFile $GSQ_REPO 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf' 'models\GSQ-RCO-IQ3_XXS\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf' 15537914144 '8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3') )
   },
   @{
     Id = 'qwen4-ud-iq4xs'; Name = 'Qwen4-35B-A3B abliterated UD-IQ4_XS (Unsloth Dynamic)'; Repo = $UD_REPO; Aliases = @('UD-IQ4_XS'); LegacyQuant = ''; UseEngram = $false
-    Hint = 'GPU da 10-12 GB e 32 GB di RAM: qualita'' alta'
+    Hint = 'qualita'' alta: GPU da 16 GB con 16 GB di RAM'
     Files = @(
       (New-CatalogFile $UD_REPO 'UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf' 'models\UD-IQ4_XS\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf' 20516282464 '7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f'),
       (New-CatalogFile $UD_REPO 'UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf' 'models\UD-IQ4_XS\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf' 11520258240 $UD_PART2_SHA)
@@ -289,10 +293,34 @@ $CATALOG = @(
   },
   @{
     Id = 'qwen4-ud-q4km'; Name = 'Qwen4-35B-A3B abliterated UD-Q4_K_M (Unsloth Dynamic)'; Repo = $UD_REPO; Aliases = @('UD-Q4_K_M'); LegacyQuant = ''; UseEngram = $false
-    Hint = 'GPU da 16 GB o piu e 32 GB di RAM: la qualita'' piu alta'
+    Hint = 'qualita'' alta: GPU da 12 GB con 32 GB di RAM'
     Files = @(
       (New-CatalogFile $UD_REPO 'UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf' 'models\UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf' 23664328800 '93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a'),
       (New-CatalogFile $UD_REPO 'UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf' 'models\UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf' 11520258240 $UD_PART2_SHA)
+    )
+  },
+  @{
+    Id = 'qwen4-ud-q4kxl'; Name = 'Qwen4-35B-A3B abliterated UD-Q4_K_XL (Unsloth Dynamic)'; Repo = $UD_REPO; Aliases = @('UD-Q4_K_XL'); LegacyQuant = ''; UseEngram = $false
+    Hint = 'come Q4_K_M ma un po'' piu preciso e piu pesante (+1 GB)'
+    Files = @(
+      (New-CatalogFile $UD_REPO 'UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf' 'models\UD-Q4_K_XL\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf' 24719106144 'a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d'),
+      (New-CatalogFile $UD_REPO 'UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf' 'models\UD-Q4_K_XL\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf' 11520258240 $UD_PART2_SHA)
+    )
+  },
+  @{
+    Id = 'qwen4-ud-q5kxl'; Name = 'Qwen4-35B-A3B abliterated UD-Q5_K_XL (Unsloth Dynamic)'; Repo = $UD_REPO; Aliases = @('UD-Q5_K_XL'); LegacyQuant = ''; UseEngram = $false
+    Hint = 'qualita'' molto alta: GPU da 16 GB con 32 GB di RAM'
+    Files = @(
+      (New-CatalogFile $UD_REPO 'UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf' 'models\UD-Q5_K_XL\Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf' 27838636640 '2b7f55d6115eb64d3fefa73ff98a590feb1f52ea37ca2d0fb2fd1c43028e91f5'),
+      (New-CatalogFile $UD_REPO 'UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf' 'models\UD-Q5_K_XL\Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf' 15360344256 '936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e')
+    )
+  },
+  @{
+    Id = 'qwen4-ud-q6kxl'; Name = 'Qwen4-35B-A3B abliterated UD-Q6_K_XL (Unsloth Dynamic)'; Repo = $UD_REPO; Aliases = @('UD-Q6_K_XL'); LegacyQuant = ''; UseEngram = $false
+    Hint = 'quasi senza perdita: GPU da 24 GB con 32 GB di RAM'
+    Files = @(
+      (New-CatalogFile $UD_REPO 'UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf' 'models\UD-Q6_K_XL\Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf' 30450999392 '220d5281bcbc33e5efdd568163f38e7e36bae3bbd2cc59803ddc5b35bdef3f66'),
+      (New-CatalogFile $UD_REPO 'UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00002-of-00002.gguf' 'models\UD-Q6_K_XL\Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00002-of-00002.gguf' 21760487616 '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e')
     )
   }
 )
@@ -304,11 +332,75 @@ function Get-CatalogExtraBytes($Entry) {
   return $sum
 }
 
+# ----------------------------------------------------------------------------
+# QUANTA MEMORIA SERVE A UN MODELLO (RAM + VRAM)
+#   Qwen4-35B-A3B: il file principale (esperti MoE) deve stare in memoria; la seconda parte (tabella PLE/engram)
+#   viene letta dal disco quando serve, quindi ne conta solo una quota. Misura di riferimento: IQ3_XXS su
+#   RTX 3060 12 GB + 16 GB di RAM gira a 33-52 token/s. Per gli altri modelli conta tutto il file.
+#   Un modello "ci sta" se servono al massimo i GB disponibili (RAM e VRAM tolta la riserva per Windows,
+#   cuckCoDe e desktop). E' "veloce" se al massimo MEM_MAX_CPU_WEIGHTS_GIB di pesi restano nella RAM di
+#   sistema: oltre, ogni token legge troppi dati dalla RAM e la generazione rallenta molto.
+# ----------------------------------------------------------------------------
+$MEM_RESERVE_RAM_GIB     = 5     # Windows + cuckCoDe
+$MEM_RESERVE_VRAM_GIB    = 1     # desktop di Windows
+$MEM_GPU_OVERHEAD_GIB    = 2.5   # VRAM che non ospita pesi: desktop, cache KV, buffer di calcolo
+$MEM_RUNTIME_GIB         = 1.5   # cache KV e buffer di calcolo
+$MEM_ENGRAM_CACHE_GIB    = 3     # quota della seconda parte (PLE) tenuta in memoria
+$MEM_MAX_CPU_WEIGHTS_GIB = 13    # oltre questa quota di pesi nella RAM di sistema il modello e' lento
+
+function Get-UsableMemoryGiB {
+  $vramGiB = [double]$gpuVramMiB / 1024
+  return ([math]::Max(0.0, [double]$ramGiB - $MEM_RESERVE_RAM_GIB) + [math]::Max(0.0, $vramGiB - $MEM_RESERVE_VRAM_GIB))
+}
+
+function Get-PlanResidentBytes($Plan) {
+  $sum = [int64]0
+  foreach ($f in @($Plan.Files)) {
+    if ($Plan.Arch -ne 'qwen4exp' -or $f.Role -eq 'model') { $sum += [int64]$f.Size }
+  }
+  return $sum
+}
+
+# NeedGiB = memoria che serve; UsableGiB = memoria disponibile; CpuGiB = pesi che restano nella RAM di sistema.
+function Get-ModelFit($Plan) {
+  $resident = [double](Get-PlanResidentBytes $Plan) / 1GB
+  $need = $resident + $MEM_RUNTIME_GIB
+  if ($Plan.Arch -eq 'qwen4exp' -and @($Plan.Files).Count -gt 1) { $need += $MEM_ENGRAM_CACHE_GIB }
+  $usable = Get-UsableMemoryGiB
+  $gpuWeights = [math]::Max(0.0, ([double]$gpuVramMiB / 1024) - $MEM_GPU_OVERHEAD_GIB)
+  $cpu = [math]::Max(0.0, $resident - $gpuWeights)
+  return @{ NeedGiB = $need; UsableGiB = $usable; CpuGiB = $cpu; Fits = ($need -le $usable); Fast = ($cpu -le $MEM_MAX_CPU_WEIGHTS_GIB) }
+}
+
+# Il modello piu grande del catalogo (ordinato dal piu piccolo) che ci sta ed e' veloce; se nessuno, il piu leggero.
 function Get-RecommendedModelId {
-  if ($gpuVramMiB -ge 15000 -and $ramGiB -ge 30) { return 'qwen4-ud-q4km' }
-  if ($gpuVramMiB -ge 10000 -and $ramGiB -ge 30) { return 'qwen4-ud-iq4xs' }
-  if ($gpuVramMiB -ge 7500 -or $ramGiB -ge 30) { return 'qwen4-iq3' }
-  return 'qwen4-iq2'
+  $best = $CATALOG[0].Id
+  foreach ($e in $CATALOG) {
+    $fit = Get-ModelFit (New-ModelPlan $e)
+    if ($fit.Fits -and $fit.Fast) { $best = $e.Id }
+  }
+  return $best
+}
+
+function Get-ModelFitText($Fit) {
+  if (-not $Fit.Fits) { return ("troppo grande: servono circa {0:N0} GB tra RAM e VRAM, ne hai circa {1:N0}: molto lento" -f $Fit.NeedGiB, $Fit.UsableGiB) }
+  if (-not $Fit.Fast) { return ("ci sta, ma circa {0:N0} GB restano nella RAM di sistema: piu lento" -f $Fit.CpuGiB) }
+  return ("ci sta (servono circa {0:N0} GB tra RAM e VRAM)" -f $Fit.NeedGiB)
+}
+
+# Avvisa se il modello scelto non ci sta o sara lento. Restituisce $false se l'utente preferisce sceglierne un altro.
+function Confirm-ModelFit($Plan, [string]$InstalledId, [bool]$CanAsk) {
+  $fit = Get-ModelFit $Plan
+  if ($fit.Fits -and $fit.Fast) { return $true }
+  if ($fit.Fits) {
+    Write-Warn ("{0}: circa {1:N0} GB del modello restano nella RAM di sistema invece che sulla scheda video. Funziona, ma e' piu lento del modello consigliato." -f $Plan.Name, $fit.CpuGiB)
+    return $true
+  }
+  Write-Warn ("{0} ha bisogno di circa {1:N0} GB tra RAM e VRAM; su questo PC ne restano circa {2:N0} (tolti Windows e cuckCoDe)." -f $Plan.Name, $fit.NeedGiB, $fit.UsableGiB)
+  Write-Warn "Funziona, ma una parte del modello verra letta di continuo dal disco: le risposte saranno molto lente."
+  if (-not $CanAsk -or ($InstalledId -and $Plan.Id -eq $InstalledId)) { return $true }
+  $a = ("" + (Read-Host "  S = installalo comunque, INVIO = torna all'elenco")).Trim()
+  return ($a -ieq 'S')
 }
 
 # Piano di installazione: tutto quello che serve sapere su un modello scelto (catalogo o Hugging Face).
@@ -369,6 +461,9 @@ function Show-ModelMenu([string]$RecommendedId, [string]$InstalledId) {
     $extra = Get-CatalogExtraBytes $e
     Write-Host ("        file principale {0} + parte aggiuntiva {1}" -f (Format-GiB $e.Files[0].Size), (Format-GiB $extra)) -ForegroundColor Gray
     Write-Host ("        per chi: {0}" -f $e.Hint) -ForegroundColor Gray
+    $fit = Get-ModelFit (New-ModelPlan $e)
+    $fitColor = if (-not $fit.Fits) { "Red" } elseif (-not $fit.Fast) { "Yellow" } else { "DarkGreen" }
+    Write-Host ("        su questo PC: {0}" -f (Get-ModelFitText $fit)) -ForegroundColor $fitColor
   }
   Write-Host ""
   Write-Host "  Oppure scrivi un modello di Hugging Face: utente/repo, utente/repo:QUANT o il link a un file .gguf" -ForegroundColor White
@@ -831,9 +926,9 @@ function Resolve-ModelChoice([string]$Text, [string]$DefaultId, [string]$Recomme
       $t = ""
       continue
     }
+    $p = $null
     try {
-      if ($spec.Kind -eq 'catalog') { return (New-ModelPlan $spec.Entry) }
-      return (Resolve-HfModel $spec)
+      if ($spec.Kind -eq 'catalog') { $p = New-ModelPlan $spec.Entry } else { $p = Resolve-HfModel $spec }
     } catch {
       $err = $_.Exception.Message
       if ($InstalledManifest -and $t -eq $InstalledId -and $InstalledManifest.id -eq $InstalledId) {
@@ -844,6 +939,11 @@ function Resolve-ModelChoice([string]$Text, [string]$DefaultId, [string]$Recomme
       if (-not $canAsk) { throw }
       Write-Warn $err
       $t = ""
+    }
+    if ($p) {
+      if (Confirm-ModelFit $p $InstalledId $canAsk) { return $p }
+      $t = ""
+      $menuShown = $false
     }
   }
 }
@@ -1134,16 +1234,23 @@ function Get-LatestCuckVersion {
 # 0. BANNER E CONTROLLI DI SISTEMA
 # ============================================================================
 Clear-Host
-Write-Host "==============================================================" -ForegroundColor Cyan
-Write-Host "   QWEN4-35B-A3B + cuckCoDe - FIRST SETUP AUTOMATICO (1-CLICK)" -ForegroundColor Cyan
-Write-Host "==============================================================" -ForegroundColor Cyan
+Write-Host ""
+Write-Host "  ==============================================================" -ForegroundColor DarkGreen
+Write-Host '                             _       ____           ____' -ForegroundColor Green
+Write-Host '        ___   _   _    ___  | | __  / ___|   ___   |  _ \    ___' -ForegroundColor Green
+Write-Host '       / __| | | | |  / __| | |/ / | |      / _ \  | | | |  / _ \' -ForegroundColor Green
+Write-Host '      | (__  | |_| | | (__  |   <  | |___  | (_) | | |_| | |  __/' -ForegroundColor Green
+Write-Host '       \___|  \__,_|  \___| |_|\_\  \____|  \___/  |____/   \___|' -ForegroundColor Green
+Write-Host ""
+Write-Host "      assistente di coding locale  |  setup $SETUP_VERSION  |  Qwen4-35B-A3B" -ForegroundColor Green
+Write-Host "  ==============================================================" -ForegroundColor DarkGreen
 Write-Host "  Prepara da zero un PC Windows con:" -ForegroundColor White
 Write-Host "   1. Prerequisiti Windows (VC++ x64)" -ForegroundColor Gray
 Write-Host "   2. Motore llama.cpp $LLAMA_BUILD (CUDA 12.4 / Vulkan / CPU auto)" -ForegroundColor Gray
 Write-Host "   3. Modello Qwen4-35B-A3B a tua scelta (catalogo o Hugging Face) + embedding vault (0.60 GiB)" -ForegroundColor Gray
 Write-Host "   4. Tutti gli script e configurazioni per cuckCoDe.exe" -ForegroundColor Gray
 Write-Host "   5. Avvio immediato del server AI + apertura di cuckCoDe.exe" -ForegroundColor Gray
-Write-Host "==============================================================" -ForegroundColor Cyan
+Write-Host "  ==============================================================" -ForegroundColor DarkGreen
 Write-Host ""
 
 if (-not [Environment]::Is64BitOperatingSystem) {
@@ -1391,7 +1498,8 @@ $modelText     = if ($Model -and $Model.Trim()) { $Model.Trim() } elseif ($Quant
 
 Write-Host ""
 Write-Host "  Scelta del modello" -ForegroundColor White
-Write-Info "Consigliato per questo PC: $recommendedId"
+Write-Info ("Memoria per il modello: circa {0:N0} GB (RAM {1} GB + VRAM {2:N0} GB, tolti Windows, cuckCoDe e desktop)." -f (Get-UsableMemoryGiB), $ramGiB, ([double]$gpuVramMiB / 1024))
+Write-Info "Consigliato per questo PC: $recommendedId (il piu grande che ci sta e resta veloce)"
 if ($installedId) { Write-Info "Gia installato: $installedId (senza -Model il setup lo ripara, non cambia modello)." }
 
 $plan = Resolve-ModelChoice $modelText $defaultId $recommendedId $installedId $installedManifest
